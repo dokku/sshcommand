@@ -1009,6 +1009,21 @@ authorized_keys_line() {
   grep -F "$(cat "${TEST_KEY_DIR}/$1.pub")" "/home/${TEST_USER}/.ssh/authorized_keys"
 }
 
+# prints the error acl-add shows for a name it refuses
+invalid_name_error() {
+  echo "Invalid key name: it must not contain control characters (such as a newline, carriage return or tab), double quotes, backslashes, dollar signs or backticks"
+}
+
+# creates the test key $2, adds it with acl-add under a placeholder name and puts the raw name $1 in its place,
+# standing for a line in the current form stored by a version that accepted names acl-add now refuses
+add_stored_key() {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" placeholder="stored-name-placeholder-$2" content
+  add_named_key "$placeholder" "$2"
+  content="$(cat "$authorized_keys")"
+  [[ "$content" == *"NAME=\\\"$placeholder\\\" "* ]] || flunk "the line of $2 does not hold its placeholder name"
+  printf '%s\n' "${content/"NAME=\\\"$placeholder\\\" "/"NAME=\\\"$1\\\" "}" >"$authorized_keys"
+}
+
 @test "(core) sshcommand acl-remove (names with regex characters are literal)" {
   add_named_key 'user[1]' key_user_bracket
   add_named_key user1 key_user1
@@ -1033,10 +1048,14 @@ authorized_keys_line() {
 
 @test "(core) sshcommand acl-remove (stored names with sed characters)" {
   local names=('.*' 'user[' 'a/b' 'a\b' '^x$' '&' $'bad\xffbyte') name index=0
-  for name in "${names[@]}"; do
+  for name in '.*' 'user[' 'a/b' '&' $'bad\xffbyte'; do
     add_named_key "$name" "key_$index"
     index=$((index + 1))
   done
+  # names acl-add now refuses, as older versions stored them: in the current form, and in the form before the fail-closed forced command
+  add_stored_key '^x$' "key_$index"
+  create_test_key key_backslash
+  old_template_line 'a\b' "${TEST_KEY_DIR}/key_backslash.pub" >>"/home/${TEST_USER}/.ssh/authorized_keys"
   add_named_key keep key_keep
   authorized_keys_line key_keep >"$TEST_KEY_DIR/expected_keys"
 
@@ -1323,7 +1342,7 @@ assert_appended_key() {
 }
 
 @test "(core) sshcommand acl-remove (a name starting with a quote does not match through the legacy form)" {
-  # baseline: passes before and after the legacy form, which is never built for a name starting with \"
+  # the removal passes before and after the legacy form, which is never built for a name starting with \"
   local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
   create_test_key key_foo
   create_test_key key_other
@@ -1336,10 +1355,12 @@ assert_appended_key() {
   assert_success ""
   cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "acl-remove \\\"foo\\\" changed authorized_keys"
 
+  # acl-add refuses the name, since it holds backslashes and quotes
   run sshcommand acl-add "$TEST_USER" '\"foo\"' "${TEST_KEY_DIR}/key_other.pub"
   echo "output: $output"
   echo "status: $status"
-  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_other.pub")"
+  assert_failure "$(invalid_name_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "the refused acl-add changed authorized_keys"
 }
 
 # prints the MD5 fingerprint of the test key $1 without its MD5: prefix, as versions using ssh-keygen before OpenSSH 6.8 stored it
@@ -1519,8 +1540,8 @@ run_with_stub() {
 
 @test "(core) sshcommand acl-add (the fingerprint check finds a key stored under a name with a quote)" {
   local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
-  # baseline: acl-add accepts this name until #308, and its unquoted backslash and space end the options field where OpenSSH would not expect it
-  add_named_key 'a"\ b' key_v
+  # a line stored by a version that accepted quotes in names, whose unquoted backslash and space end the options field where OpenSSH would not expect it
+  add_stored_key 'a"\ b' key_v
   cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
 
   run sshcommand acl-add "$TEST_USER" other "${TEST_KEY_DIR}/key_v.pub"
@@ -2103,7 +2124,12 @@ list_skip_warning() {
   local names=('back\slash' 'q\"uote' 'ends\' dep deploy Deploy 'de*' '[d]eploy' 'a\" b') name index=0 entries=()
   for name in "${names[@]}"; do
     index=$((index + 1))
-    add_named_key "$name" "key_$index"
+    # names with a backslash are stored as older versions stored them, since acl-add now refuses them
+    if [[ "$name" == *\\* ]]; then
+      add_stored_key "$name" "key_$index"
+    else
+      add_named_key "$name" "key_$index"
+    fi
     entries+=("$(sha256_of "key_$index")" "$name" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_$index.pub")")
   done
 
@@ -2311,7 +2337,8 @@ list_skip_warning() {
   run sshcommand acl-add "$TEST_USER" comment "${TEST_KEY_DIR}/key_comment.pub"
   echo "acl-add comment: status $status, output: $output"
   assert_success "$(sha256_of key_comment)"
-  add_named_key "$name" key_name
+  # a name stored by a version that accepted control bytes, since acl-add now refuses them
+  add_stored_key "$name" key_name
   add_named_key plain key_plain
 
   list_with_stderr false "$TEST_USER"
@@ -2342,4 +2369,113 @@ list_skip_warning() {
     "$(jq -cM . <<<"$output")"
   assert_equal "$(list_json "$(sha256_of key_comment)" comment "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_comment.pub")")" "$(sshcommand list "$TEST_USER" comment json)"
   assert_equal "$(list_json "$(sha256_of key_name)" "$name" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_name.pub")")" "$(sshcommand list "$TEST_USER" "$name" json)"
+}
+
+@test "(core) sshcommand acl-add (refuses names that could break the line or the forced command)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" name checks locale locales=("")
+  add_named_key user1 key_user1
+  create_test_key key_new
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  # a newline, carriage return, tab and other control bytes, a quote that ends the command option or plants a FINGERPRINT= option, backslashes, and $ and backticks the login shell expands;
+  # the last three hide a backtick or backslash as the second byte of a GBK, Shift_JIS or GB18030 character (0x81) or a Big5 one (0xa4), so they are only refused when bytes are compared
+  # shellcheck disable=SC2016
+  local names=($'x\nssh-ed25519 AAAA y' $'x\r' $'a\tb' $'a\001b' $'a\177b' 'x"y' "x\",no-pty,command=\"FINGERPRINT=$(sha256_of key_user1) " 'x\y' 'ends\' 'a$(id)' '$HOME' 'a`id`' $'a\x81\x60id\x81\x60' $'x\x81\x5c' $'a\xa4\x60id\xa4\x60')
+  # also in a multibyte locale whose characters can end in those bytes, when one is installed
+  locale="$(locale -a | grep -i -m 1 -E '\.(gbk|big5|sjis|gb18030)$' || true)"
+  if [[ -n "$locale" ]]; then
+    locales+=("$locale")
+  fi
+  echo "locales: ${locales[*]}"
+  for locale in "${locales[@]}"; do
+    for name in "${names[@]}"; do
+      for checks in true false; do
+        run env ${locale:+LC_ALL="$locale"} SSHCOMMAND_CHECK_DUPLICATE_NAME="$checks" SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT="$checks" sshcommand acl-add "$TEST_USER" "$name" "${TEST_KEY_DIR}/key_new.pub"
+        echo "acl-add [$name] with duplicate checks $checks in the locale [$locale]: status $status, output: $output"
+        assert_failure "$(invalid_name_error)"
+        cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "the refused acl-add [$name] changed authorized_keys"
+      done
+    done
+  done
+
+  # the key given on stdin is refused the same way
+  # shellcheck disable=SC2016
+  run bash -c 'sshcommand acl-add "$1" "$2" <"$3"' _ "$TEST_USER" 'a$b' "${TEST_KEY_DIR}/key_new.pub"
+  echo "acl-add from stdin: status $status, output: $output"
+  assert_failure "$(invalid_name_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "the refused acl-add from stdin changed authorized_keys"
+}
+
+@test "(core) sshcommand acl-add (names with other punctuation, spaces and non-ASCII bytes reach the forced command)" {
+  # baseline: passes on main too, and fails when acl-add refuses more than it must
+  local names=('broken user' "it's" 'a!b' 'user@host' '#1;x&y|z' 'a,b=c' '[x]*?~%^{}<>()' $'jos\xc3\xa9' $'bad\xffbyte') name index shell shells=(bash dash)
+  make_scratch_dir
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nprintf "%%s" "$NAME" >"%s/name"\n' "$SCRATCH_DIR" >"$SCRATCH_DIR/show-name"
+  chmod 0755 "$SCRATCH_DIR/show-name"
+  sshcommand create "$TEST_USER" "$SCRATCH_DIR/show-name"
+  index=0
+  for name in "${names[@]}"; do
+    add_named_key "$name" "key_$index"
+    index=$((index + 1))
+  done
+
+  # the image CI runs in has no zsh
+  if command -v zsh >/dev/null; then
+    shells+=(zsh)
+  fi
+  echo "shells: ${shells[*]}"
+  for shell in "${shells[@]}"; do
+    for name in "${names[@]}"; do
+      rm -f "$SCRATCH_DIR/name"
+      login_with_key "$name" "$(command -v "$shell")"
+      assert_success ""
+      printf '%s' "$name" | cmp - "$SCRATCH_DIR/name" || flunk "with $shell, the program did not get the name [$name] as NAME"
+    done
+  done
+}
+
+@test "(core) sshcommand acl-remove (keys stored under names acl-add now refuses)" {
+  # baseline: passes on main too, and fails when acl-remove, acl-remove-by-fingerprint or list refuse these names
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" name index
+  # shellcheck disable=SC2016
+  local names=('q\"uote' 'ends\' 'a$(id)' 'a`id`' $'soh\001' 'a"\ b')
+  index=0
+  for name in "${names[@]}"; do
+    add_stored_key "$name" "key_$index"
+    index=$((index + 1))
+  done
+  for index in 0 1 2 3 4 5; do
+    authorized_keys_line "key_$index" >"$TEST_KEY_DIR/line_$index"
+  done
+
+  # the lines list can read are shown with their names; ssh-keygen cannot read the one whose options the raw quote broke, so list needs its warnings ignored and then skips that line
+  list_with_stderr false "$TEST_USER"
+  assert_failure ""
+  list_with_stderr true "$TEST_USER"
+  assert_success "$(
+    for index in 0 1 2 3 4; do
+      list_text_line "$(sha256_of "key_$index")" "${names[index]}" "$DEFAULT_ALLOWED_KEYS"
+    done
+  )"
+  assert_equal "/home/${TEST_USER}/.ssh/authorized_keys line 6 failed ssh-keygen check, ignoring."$'\n'"$(list_skip_warning 6)" "$(cat "$TEST_KEY_DIR/stderr")"
+  for index in 0 1 2 3 4; do
+    list_with_stderr true "$TEST_USER" "${names[index]}"
+    assert_success "$(list_text_line "$(sha256_of "key_$index")" "${names[index]}" "$DEFAULT_ALLOWED_KEYS")"
+  done
+
+  # each name removes exactly its own line
+  remove_and_expect 'a"\ b' 0 1 2 3 4
+  remove_and_expect 'q\"uote' 1 2 3 4
+  remove_and_expect 'ends\' 2 3 4
+  # shellcheck disable=SC2016
+  remove_and_expect 'a$(id)' 3 4
+  # shellcheck disable=SC2016
+  remove_and_expect 'a`id`' 4
+  remove_and_expect $'soh\001'
+
+  # and by fingerprint
+  # shellcheck disable=SC2016
+  add_stored_key 'a$(id)' key_fp
+  : >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_fp)"
 }
