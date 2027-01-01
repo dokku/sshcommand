@@ -53,6 +53,8 @@ export SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT="false"
 export SSHCOMMAND_CHECK_DUPLICATE_NAME="false"
 ```
 
+When run as root, sshcommand changes `~/.ssh/authorized_keys` and `~/.sshcommand` as the managed user, through `runuser` (or `su` where `runuser` is not installed), in a new session without root's terminal, without root's open files and with a umask of `022`. Those paths must be owned and writable by that user. Symlinks in the home are never followed with root's permissions: adding a key or running `create` through a link to a file the user cannot write fails with an error, and removing a key may replace such a link with a regular file. `sshcommand create` resets ownership of the user's home directory without following symlinks, so re-running it repairs files in it that are owned by root. When the home directory is itself a symlink, `create` does not follow it: the directory it points at, its `.ssh` directory, `.ssh/authorized_keys` and `.sshcommand` must already be owned by the user, or the commands fail with an error.
+
 Now anywhere with the private key you can easily run:
 
 ```shell

@@ -86,6 +86,85 @@ fn-adduser() {
   esac
 }
 
+fn-find-runuser() {
+  declare desc="Prints the path to runuser, or fails when it is not installed"
+  local l_candidate
+
+  if command -v runuser; then
+    return 0
+  fi
+
+  for l_candidate in /usr/sbin/runuser /sbin/runuser; do
+    if [[ -x "$l_candidate" ]]; then
+      echo "$l_candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+fn-run-as-user() {
+  declare desc="Runs a command as the given user with umask 022 from /"
+  declare l_user="$1"
+  shift
+  local l_runuser l_uid
+  # shellcheck disable=SC2016
+  local l_script='cd / && umask 022 && exec "$0" "$@"'
+
+  l_uid="$(id -u "$l_user")" || log-fail "Unable to find the uid of $l_user"
+  if [[ "$EUID" -ne 0 ]] || [[ "$l_uid" == "0" ]]; then
+    /bin/sh -c "$l_script" "$@"
+    return
+  fi
+
+  if l_runuser="$(fn-find-runuser)"; then
+    fn-run-detached "$l_runuser" -u "$l_user" -- /bin/sh -c "$l_script" "$@"
+  else
+    fn-run-as-user-su "$l_user" "$@"
+  fi
+}
+
+fn-run-as-user-su() {
+  declare desc="Runs a command as the given user through su with umask 022 from /"
+  declare l_user="$1"
+  shift
+
+  command -v su >/dev/null || log-fail "Unable to run commands as $l_user: neither runuser nor su is available"
+  # shellcheck disable=SC2016
+  fn-run-detached su -s /bin/sh -c 'cd / && umask 022 && exec "$0" "$@"' "$l_user" -- "$@"
+}
+
+fn-run-detached() (
+  declare desc="Runs a command in a new session without a controlling terminal, passing its output through pipes"
+
+  command -v setsid >/dev/null || log-fail "Unable to run commands without a terminal: setsid is not available"
+  local l_fd
+  if [[ -t 0 ]]; then
+    exec </dev/null
+  fi
+
+  # close every inherited file descriptor above 2 so the command cannot use files root opened
+  if [[ -d /proc/self/fd ]]; then
+    for l_fd in /proc/self/fd/*; do
+      l_fd="${l_fd##*/}"
+      if [[ "$l_fd" =~ ^[0-9]+$ ]] && [[ "$l_fd" -gt 2 ]]; then
+        exec {l_fd}<&-
+      fi
+    done
+  else
+    for ((l_fd = 3; l_fd < 256; l_fd++)); do
+      exec {l_fd}<&-
+    done
+  fi
+
+  # stdout and stderr go through pipes so the command never holds the caller's terminal
+  {
+    setsid "$@" 2>&1 1>&3 3>&- | cat >&2
+    exit "${PIPESTATUS[0]}"
+  } 3>&1 | cat
+  exit "${PIPESTATUS[0]}"
+)
+
 fn-verify-file() {
   declare desc="Test that public key is valid"
   declare file="$1"
@@ -119,6 +198,12 @@ fn-verify-file() {
   fi
 }
 
+fn-authorized-keys-error() {
+  declare desc="Prints the error shown when authorized_keys cannot be updated as the user"
+  declare l_user="$1" l_userhome="$2"
+  echo "Unable to update $l_userhome/.ssh/authorized_keys as $l_user (see the error above); if it is a permission error, make sure the home directory of $l_user (the directory it points at, if it is a symlink), its .ssh directory and .ssh/authorized_keys are owned and writable by $l_user"
+}
+
 log-fail() {
   declare desc="Log fail formatter"
   echo "$@" 1>&2
@@ -140,7 +225,7 @@ log-verbose() {
 sshcommand-create() {
   declare desc="Creates a local system user and installs sshcommand skeleton"
   declare USER="$1" COMMAND="$2"
-  local USERHOME
+  local ERROR_MESSAGE USERHOME
 
   if [[ -z "$USER" ]] || [[ -z "$COMMAND" ]]; then
     log-fail "Usage: sshcommand create" "$(fn-args "sshcommand-create")"
@@ -153,17 +238,28 @@ sshcommand-create() {
   fi
 
   USERHOME=$(sh -c "echo ~$USER")
-  mkdir -p "$USERHOME/.ssh"
-  touch "$USERHOME/.ssh/authorized_keys"
-  chmod 0700 "$USERHOME/.ssh/authorized_keys"
-  echo "$COMMAND" >"$USERHOME/.sshcommand"
+  # a trailing slash would make chown follow a home directory that is a symlink
+  while [[ "$USERHOME" == */ ]] && [[ "$USERHOME" != "/" ]]; do
+    USERHOME="${USERHOME%/}"
+  done
+  if [[ ! -e "$USERHOME" ]] && [[ ! -L "$USERHOME" ]]; then
+    mkdir -p "$USERHOME"
+  fi
+  # chown -R follows neither a symlinked home directory nor symlinks inside it
   chown -R "$USER" "$USERHOME"
+
+  ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
+  fn-run-as-user "$USER" mkdir -p "$USERHOME/.ssh" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" touch "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  echo "$COMMAND" | fn-run-as-user "$USER" tee "$USERHOME/.sshcommand" >/dev/null \
+    || log-fail "Unable to write $USERHOME/.sshcommand as $USER (see the error above); if it is a permission error, make sure $USERHOME/.sshcommand is owned and writable by $USER"
 }
 
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS FINGERPRINT KEY KEY_FILE KEY_PREFIX NEW_KEY USERHOME
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT KEY KEY_FILE KEY_PREFIX NEW_KEY USERHOME
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -172,7 +268,8 @@ sshcommand-acl-add() {
   getent passwd "$USER" >/dev/null || false
   USERHOME=$(sh -c "echo ~$USER")
 
-  NEW_KEY=$(grep "NAME=\\\\\"$NAME"\\\\\" "$USERHOME/.ssh/authorized_keys" || true)
+  ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
+  NEW_KEY=$(fn-run-as-user "$USER" grep "NAME=\\\\\"$NAME"\\\\\" "$USERHOME/.ssh/authorized_keys" </dev/null || true)
   if [[ "$SSHCOMMAND_CHECK_DUPLICATE_NAME" == "true" ]] && [[ -n "$NEW_KEY" ]]; then
     log-fail "Duplicate ssh key name"
   fi
@@ -193,21 +290,22 @@ sshcommand-acl-add() {
     log-fail "Invalid ssh public key"
   fi
 
-  if [[ "$SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT" == "true" ]] && grep -qF "$FINGERPRINT" "$USERHOME/.ssh/authorized_keys"; then
+  if [[ "$SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT" == "true" ]] && fn-run-as-user "$USER" grep -qF "$FINGERPRINT" "$USERHOME/.ssh/authorized_keys" </dev/null; then
     log-fail "Duplicate ssh public key specified"
   fi
 
   ALLOWED_KEYS="${SSHCOMMAND_ALLOWED_KEYS:="no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding"}"
   KEY_PREFIX="command=\"FINGERPRINT=$FINGERPRINT NAME=\\\"$NAME\\\" \`cat $USERHOME/.sshcommand\` \$SSH_ORIGINAL_COMMAND\",$ALLOWED_KEYS"
-  echo "$KEY_PREFIX $KEY" >>"$USERHOME/.ssh/authorized_keys"
-  chmod 0700 "$USERHOME/.ssh/authorized_keys"
+  fn-run-as-user "$USER" touch "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  echo "$KEY_PREFIX $KEY" | fn-run-as-user "$USER" tee -a "$USERHOME/.ssh/authorized_keys" >/dev/null || log-fail "$ERROR_MESSAGE"
   echo "$FINGERPRINT"
 }
 
 sshcommand-acl-remove() {
   declare desc="Removes SSH key by name"
   declare USER="$1" NAME="$2"
-  local USERHOME
+  local ERROR_MESSAGE USERHOME
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-remove" "$(fn-args "sshcommand-acl-remove")"
@@ -216,14 +314,15 @@ sshcommand-acl-remove() {
   getent passwd "$USER" >/dev/null || false
   USERHOME=$(sh -c "echo ~$USER")
 
-  sed --in-place "/ NAME=\\\\\"$NAME\\\\\" /d" "$USERHOME/.ssh/authorized_keys"
-  chmod 0700 "$USERHOME/.ssh/authorized_keys"
+  ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
+  fn-run-as-user "$USER" sed --in-place "/ NAME=\\\\\"$NAME\\\\\" /d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
 }
 
 sshcommand-acl-remove-by-fingerprint() {
   declare desc="Removes SSH key by fingerprint"
   declare USER="$1" FINGERPRINT="$2"
-  local USERHOME
+  local ERROR_MESSAGE USERHOME
 
   if [[ -z "$USER" ]] || [[ -z "$FINGERPRINT" ]]; then
     log-fail "Usage: sshcommand acl-remove-by-fingerprint" "$(fn-args "sshcommand-acl-remove-by-fingerprint")"
@@ -232,9 +331,10 @@ sshcommand-acl-remove-by-fingerprint() {
   getent passwd "$USER" >/dev/null || false
   USERHOME=$(sh -c "echo ~$USER")
 
+  ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   # shellcheck disable=SC1117
-  sed --in-place "\#\"FINGERPRINT=$FINGERPRINT #d" "$USERHOME/.ssh/authorized_keys"
-  chmod 0700 "$USERHOME/.ssh/authorized_keys"
+  fn-run-as-user "$USER" sed --in-place "\#\"FINGERPRINT=$FINGERPRINT #d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
 }
 
 sshcommand-list() {
