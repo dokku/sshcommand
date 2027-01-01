@@ -694,7 +694,7 @@ fn-user-home() {
 }
 
 fn-forced-command() {
-  declare desc="Prints the command substitution that outputs the user's .sshcommand, or false when it cannot be read or holds no command"
+  declare desc="Prints the forced command text that follows the key name: statements that turn off pathname expansion and export FINGERPRINT and NAME, then the command substitution that outputs the user's .sshcommand, or false when it cannot be read or holds no command"
   declare l_userhome="$1"
   local l_path
 
@@ -704,10 +704,13 @@ fn-forced-command() {
   fi
 
   l_path="'$l_userhome/.sshcommand'"
+  # the login shell splits the words of .sshcommand and SSH_ORIGINAL_COMMAND, so pathname expansion is turned off in that shell first; a subshell cannot change it for its parent;
+  # the assignments before the empty command substitution set FINGERPRINT and NAME in that shell, and the line still starts as every parser expects, with a backtick after the name;
+  # set -o noglob, because in zsh set -f means NO_RCS
   # reads the file once and prints it, or prints false when it cannot be read or has no word to run, so SSH_ORIGINAL_COMMAND never becomes the program;
   # the words are counted on a command substitution because zsh does not split an unquoted variable
   # shellcheck disable=SC2016
-  printf '%s' '`set -f; if c=$(cat '"$l_path"' 2>/dev/null) && set -- $(printf %s \"$c\") && [ $# -gt 0 ]; then printf %s \"$c\"; else echo false; fi`'
+  printf '%s' '`:`; set -o noglob; export FINGERPRINT NAME; `set -f; if c=$(cat '"$l_path"' 2>/dev/null) && set -- $(printf %s \"$c\") && [ $# -gt 0 ]; then printf %s \"$c\"; else echo false; fi`'
 }
 
 log-fail() {

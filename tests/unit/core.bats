@@ -89,16 +89,16 @@ user_home() {
   getent passwd "$TEST_USER" | cut -d: -f6
 }
 
-# runs the forced command of the key named $1 the way sshd does, with the shell $2 and SSH_ORIGINAL_COMMAND="echo escaped"; $3 is an optional run status check such as -127
+# runs the forced command of the key named $1 the way sshd does, from the home directory with the shell $2 and SSH_ORIGINAL_COMMAND set to $4, by default "echo escaped"; $3 is an optional run status check such as -127
 login_with_key() {
-  local name="$1" shell="$2" status_check="$3" home line cmd
+  local name="$1" shell="$2" status_check="$3" ssh_command="${4-echo escaped}" home line cmd
   home="$(user_home)"
   line="$(grep -F "NAME=\\\"$name\\\" " "$home/.ssh/authorized_keys")"
   cmd="${line#command=\"}"
   cmd="${cmd%\",*}"
   cmd="${cmd//\\\"/\"}"
   # shellcheck disable=SC2016
-  run ${status_check:+"$status_check"} bash -c 'cd "$1" && exec runuser -u "$2" -- env -i PATH=/usr/bin:/bin HOME="$1" SSH_ORIGINAL_COMMAND="echo escaped" "$3" -c "$4"' _ "$home" "$TEST_USER" "$shell" "$cmd"
+  run ${status_check:+"$status_check"} bash -c 'cd "$1" && exec runuser -u "$2" -- env -i PATH=/usr/bin:/bin HOME="$1" SSH_ORIGINAL_COMMAND="$5" "$3" -c "$4"' _ "$home" "$TEST_USER" "$shell" "$cmd" "$ssh_command"
   echo "login $name with $shell: status $status, output: $output"
 }
 
@@ -2441,6 +2441,165 @@ list_skip_warning() {
       printf '%s' "$name" | cmp - "$SCRATCH_DIR/name" || flunk "with $shell, the program did not get the name [$name] as NAME"
     done
   done
+}
+
+# writes a program to SCRATCH_DIR that saves NAME, FINGERPRINT and then each argument in brackets, one per line, to SCRATCH_DIR/args, and makes it, followed by the optional words $1, the command of the user
+make_args_program() {
+  make_scratch_dir
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\n{ printf "%%s\\n" "$NAME" "$FINGERPRINT"; for arg; do printf "[%%s]\\n" "$arg"; done; } >"%s/args"\n' "$SCRATCH_DIR" >"$SCRATCH_DIR/show-args"
+  chmod 0755 "$SCRATCH_DIR/show-args"
+  sshcommand create "$TEST_USER" "$SCRATCH_DIR/show-args${1:+ $1}"
+}
+
+# sets LOGIN_SHELLS to the absolute paths of bash and dash, of busybox ash through a link in SCRATCH_DIR when busybox is installed, and of zsh when it is installed
+login_shells() {
+  LOGIN_SHELLS=("$(command -v bash)" "$(command -v dash)")
+  if command -v busybox >/dev/null; then
+    ln -s "$(command -v busybox)" "$SCRATCH_DIR/ash"
+    LOGIN_SHELLS+=("$SCRATCH_DIR/ash")
+  fi
+  # the image CI runs in has neither busybox nor zsh
+  if command -v zsh >/dev/null; then
+    LOGIN_SHELLS+=("$(command -v zsh)")
+  fi
+  echo "login shells: ${LOGIN_SHELLS[*]}"
+}
+
+# logs in with the key named user1 with the shell $1 and the SSH command $2, with zsh options $3 set in ~/.zshenv, and checks that the program got NAME, FINGERPRINT and the arguments $4
+assert_login_args() {
+  local shell="$1" ssh_command="$2" zsh_options="$3" expected="$4" home
+  home="$(user_home)"
+  rm -f "$home/.zshenv" "$SCRATCH_DIR/args"
+  if [[ -n "$zsh_options" ]]; then
+    printf 'setopt %s\n' "$zsh_options" >"$home/.zshenv"
+  fi
+  echo "shell: $shell, zsh options: [$zsh_options], SSH command: [$ssh_command]"
+  login_with_key user1 "$shell" "" "$ssh_command"
+  assert_success ""
+  assert_equal "$(printf 'user1\n%s\n%s' "$KEY_FINGERPRINT" "$expected")" "$(cat "$SCRATCH_DIR/args")"
+}
+
+@test "(core) sshcommand acl-add (the SSH command reaches the program without pathname expansion)" {
+  local home shell zsh_options
+  # shellcheck disable=SC2016
+  local ssh_command='one "two three" * ?file [ab]file ~ $HOME a\b'
+  make_args_program
+  home="$(user_home)"
+  touch "$home/afile" "$home/bfile"
+  KEY_FINGERPRINT="$(sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub")"
+  login_shells
+
+  for shell in "${LOGIN_SHELLS[@]}"; do
+    if [[ "$shell" == */zsh ]]; then
+      # zsh splits and globs no unquoted parameter by default, and with GLOB_SUBST it globs the whole command as one word
+      for zsh_options in "" GLOB_SUBST; do
+        assert_login_args "$shell" "$ssh_command" "$zsh_options" "[$ssh_command]"
+        assert_login_args "$shell" "git-receive-pack 'app'" "$zsh_options" "[git-receive-pack 'app']"
+      done
+      continue
+    fi
+    # shellcheck disable=SC2016
+    assert_login_args "$shell" "$ssh_command" "" "$(printf '[%s]\n' one '"two' 'three"' '*' '?file' '[ab]file' '~' '$HOME' 'a\b')"
+    assert_login_args "$shell" "git-receive-pack 'app'" "" "$(printf '[%s]\n' git-receive-pack "'app'")"
+  done
+}
+
+@test "(core) sshcommand acl-add (words of .sshcommand are not expanded into file names)" {
+  local shell zsh_options
+  make_args_program '[ab]file'
+  touch "$(user_home)/afile"
+  KEY_FINGERPRINT="$(sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub")"
+  login_shells
+
+  for shell in "${LOGIN_SHELLS[@]}"; do
+    for zsh_options in "" GLOB_SUBST; do
+      if [[ -n "$zsh_options" ]] && [[ "$shell" != */zsh ]]; then
+        continue
+      fi
+      assert_login_args "$shell" "x" "$zsh_options" "$(printf '[%s]\n' '[ab]file' x)"
+    done
+  done
+}
+
+@test "(core) sshcommand list (lines with the forced command before and after pathname expansion was turned off)" {
+  # baseline: passes on main too, and fails when the forced command acl-add writes stops matching list, acl-remove, acl-remove-by-fingerprint or the duplicate checks
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" content
+  create_test_key plain_key
+  add_named_key new-user new_key
+  add_named_key earlier-user earlier_key
+  # the line of earlier_key gets the forced command acl-add wrote before it turned off pathname expansion in the login shell
+  # shellcheck disable=SC2016
+  content="$(sed '/earlier-user/s/ `:`; set -o noglob; export FINGERPRINT NAME; `/ `/' "$authorized_keys")"
+  printf '%s\n' "$content" >"$authorized_keys"
+  grep -F 'NAME=\"earlier-user\" `set -f; if c=$(cat' "$authorized_keys" || flunk "the line of earlier_key is not in the earlier form"
+  cat "${TEST_KEY_DIR}/plain_key.pub" >>"$authorized_keys"
+
+  run sshcommand list "$TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(printf '%s NAME="%s" SSHCOMMAND_ALLOWED_KEYS="%s"\n' \
+    "$(fingerprint_of "${TEST_KEY_DIR}/new_key.pub")" new-user "$DEFAULT_ALLOWED_KEYS" \
+    "$(fingerprint_of "${TEST_KEY_DIR}/earlier_key.pub")" earlier-user "$DEFAULT_ALLOWED_KEYS")"
+
+  local name key
+  for name in new-user earlier-user; do
+    run sshcommand acl-add "$TEST_USER" "$name" "${TEST_KEY_DIR}/plain_key.pub"
+    echo "acl-add $name: status $status, output: $output"
+    assert_failure "Duplicate ssh key name"
+  done
+  for key in new_key earlier_key; do
+    run sshcommand acl-add "$TEST_USER" other-name "${TEST_KEY_DIR}/$key.pub"
+    echo "acl-add $key: status $status, output: $output"
+    assert_failure "Duplicate ssh public key specified"
+  done
+
+  run sshcommand acl-remove "$TEST_USER" earlier-user
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(fingerprint_of "${TEST_KEY_DIR}/new_key.pub")"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  cmp "${TEST_KEY_DIR}/plain_key.pub" "$authorized_keys" || flunk "authorized_keys does not hold exactly the unrelated key"
+
+  # the other way round: the new line by name and the earlier line by fingerprint
+  run sshcommand acl-add "$TEST_USER" new-user "${TEST_KEY_DIR}/new_key.pub"
+  assert_success
+  run sshcommand acl-add "$TEST_USER" earlier-user "${TEST_KEY_DIR}/earlier_key.pub"
+  assert_success
+  # shellcheck disable=SC2016
+  content="$(sed '/earlier-user/s/ `:`; set -o noglob; export FINGERPRINT NAME; `/ `/' "$authorized_keys")"
+  printf '%s\n' "$content" >"$authorized_keys"
+  run sshcommand acl-remove "$TEST_USER" new-user
+  assert_success
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(fingerprint_of "${TEST_KEY_DIR}/earlier_key.pub")"
+  assert_success
+  cmp "${TEST_KEY_DIR}/plain_key.pub" "$authorized_keys" || flunk "authorized_keys does not hold exactly the unrelated key"
+
+  # lines storing the MD5 fingerprint are only found through their key field, which the options grammar reaches past each forced command
+  run sshcommand acl-add "$TEST_USER" new-user "${TEST_KEY_DIR}/new_key.pub"
+  assert_success
+  run sshcommand acl-add "$TEST_USER" earlier-user "${TEST_KEY_DIR}/earlier_key.pub"
+  assert_success
+  # shellcheck disable=SC2016
+  content="$(sed '/earlier-user/s/ `:`; set -o noglob; export FINGERPRINT NAME; `/ `/' "$authorized_keys")"
+  for key in new_key earlier_key; do
+    content="${content/"FINGERPRINT=$(sha256_of "$key") "/"FINGERPRINT=MD5:$(md5_hex "$key") "}"
+  done
+  printf '%s\n' "$content" >"$authorized_keys"
+  grep -F "FINGERPRINT=MD5:$(md5_hex new_key) NAME=\\\"new-user\\\" " "$authorized_keys" || flunk "the line of new_key does not store its MD5 fingerprint"
+  grep -F "FINGERPRINT=MD5:$(md5_hex earlier_key) NAME=\\\"earlier-user\\\" \`set -f;" "$authorized_keys" || flunk "the line of earlier_key does not store its MD5 fingerprint"
+  for key in new_key earlier_key; do
+    run sshcommand acl-add "$TEST_USER" other-name "${TEST_KEY_DIR}/$key.pub"
+    echo "acl-add $key with an MD5 line: status $status, output: $output"
+    assert_failure "Duplicate ssh public key specified"
+    run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of "$key")"
+    echo "acl-remove-by-fingerprint $key with an MD5 line: status $status, output: $output"
+    assert_success
+  done
+  cmp "${TEST_KEY_DIR}/plain_key.pub" "$authorized_keys" || flunk "authorized_keys does not hold exactly the unrelated key"
 }
 
 @test "(core) sshcommand acl-remove (keys stored under names acl-add now refuses)" {
