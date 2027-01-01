@@ -732,9 +732,9 @@ $marker
   printf '%s' "${l_output%e}"
 }
 fn-user-home() {
-  declare desc="Prints the home directory in the passwd entry of the given user"
+  declare desc="Prints the home directory in the passwd entry of the given user, without . components and without repeated or trailing slashes"
   declare l_user="$1"
-  local l_colons l_entry l_home l_name
+  local l_colons l_entry l_home l_name l_normal="" l_part l_parts
 
   if ! l_entry="$(getent passwd "$l_user")" || [[ -z "$l_entry" ]] || [[ "$l_entry" == *$'\n'* ]]; then
     echo "\"$l_user\" is not a user on this system" 1>&2
@@ -758,7 +758,38 @@ fn-user-home() {
     printf '%s\n' "The home directory of \"$l_user\" in passwd is not an absolute path: $l_home" 1>&2
     return 1
   fi
-  printf '%s\n' "$l_home"
+
+  # a trailing slash or . would make root's chown -h in create follow a home directory that is a symlink;
+  # read splits at slashes without pathname expansion, and .. is kept, since removing it by text could name another directory than the one the kernel resolves
+  IFS=/ read -r -a l_parts <<<"$l_home"
+  for l_part in "${l_parts[@]}"; do
+    if [[ -z "$l_part" ]] || [ "$l_part" = . ]; then
+      continue
+    fi
+    l_normal+="/$l_part"
+  done
+  printf '%s\n' "${l_normal:-/}"
+}
+
+fn-refuse-dotdot-home() {
+  declare desc="Fails when the home directory, as fn-user-home prints it, has a .. component"
+  declare l_user="$1" l_userhome="$2"
+
+  if [[ "$l_userhome/" == */../* ]]; then
+    log-fail "The home directory of \"$l_user\" in passwd contains a .. component: $l_userhome; set it to the directory it resolves to with usermod -d"
+  fi
+}
+
+fn-move-aside-error() {
+  declare desc="Prints the error create shows for a path in the home it refuses, with the rename root can run to move it aside"
+  declare l_user="$1" l_path="$2" l_required="$3"
+  local l_command l_stamp
+
+  # the command only renames, which never changes an owner, -T never moves the path into a directory or through a symlink at the new name, a symlink at the path is renamed itself,
+  # and -n with a timestamped name never replaces an earlier backup; printf %q quotes every word, so a home with spaces or shell characters stays one word
+  l_stamp="$(date +%Y%m%d%H%M%S)"
+  l_command="$(printf 'mv -n -T -- %q %q' "$l_path" "$l_path.old.$l_stamp")"
+  printf '%s\n' "Unable to use $l_path for $l_user: it must be $l_required (a symlink to one is followed), and create does not change the owner of anything in the home. As root, move it aside with: $l_command (if that name exists, pick another); then run create again, which makes a new one as $l_user, inspect the old one and add the keys you still trust with: sshcommand acl-add $(printf '%q' "$l_user") <NAME> <KEY_FILE>"
 }
 
 fn-forced-command() {
@@ -802,7 +833,7 @@ log-verbose() {
 sshcommand-create() {
   declare desc="Creates a local system user and installs sshcommand skeleton"
   declare USER="$1" COMMAND="$2"
-  local ERROR_MESSAGE USERHOME l_replace_script
+  local ERROR_MESSAGE USERHOME l_owner_check l_replace_script
 
   if [[ -z "$USER" ]] || [[ -z "${COMMAND//[[:space:]]/}" ]]; then
     log-fail "Usage: sshcommand create" "$(fn-args "sshcommand-create")"
@@ -816,17 +847,37 @@ sshcommand-create() {
   fi
 
   USERHOME="$(fn-user-home "$USER")" || exit 1
-  # a trailing slash would make chown follow a home directory that is a symlink
-  while [[ "$USERHOME" == */ ]] && [[ "$USERHOME" != "/" ]]; do
-    USERHOME="${USERHOME%/}"
-  done
+  fn-refuse-dotdot-home "$USER" "$USERHOME"
   if [[ ! -e "$USERHOME" ]] && [[ ! -L "$USERHOME" ]]; then
     mkdir -p "$USERHOME"
   fi
-  # chown -R follows neither a symlinked home directory nor symlinks inside it
-  chown -R "$USER" "$USERHOME"
+  # only the home directory itself changes owner, and a symlinked home directory is not followed;
+  # a recursive chown as root would give the user any file it hard-linked into its home
+  chown -h "$USER" "$USERHOME"
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
+  # root never changes the owner of anything inside the home, so a .ssh or authorized_keys of the wrong type or not the user's, also through a symlink, is refused, with a fix that only renames it
+  # shellcheck disable=SC2016
+  l_owner_check="$(fn-run-as-user "$USER" /bin/sh -c '
+    dir="$1"
+    file="$1/authorized_keys"
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+      echo ok
+    elif [ ! -d "$dir" ] || [ ! -O "$dir" ] || [ ! -w "$dir" ] || [ ! -x "$dir" ]; then
+      echo dir
+    elif { [ -e "$file" ] || [ -L "$file" ]; } && { [ ! -f "$file" ] || [ ! -O "$file" ]; }; then
+      echo file
+    else
+      echo ok
+    fi
+  ' sh "$USERHOME/.ssh" </dev/null)" || log-fail "$ERROR_MESSAGE"
+  if [ "$l_owner_check" = dir ]; then
+    log-fail "$(fn-move-aside-error "$USER" "$USERHOME/.ssh" "a directory that $USER owns and can write and search")"
+  elif [ "$l_owner_check" = file ]; then
+    log-fail "$(fn-move-aside-error "$USER" "$USERHOME/.ssh/authorized_keys" "a regular file that $USER owns")"
+  elif [ "$l_owner_check" != ok ]; then
+    log-fail "$ERROR_MESSAGE"
+  fi
   fn-run-as-user "$USER" mkdir -p "$USERHOME/.ssh" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" touch "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
@@ -873,6 +924,8 @@ sshcommand-acl-add() {
   fi
 
   USERHOME="$(fn-user-home "$USER")" || exit 1
+  # create refuses such a home, so no new forced command names it; list and the removals still accept it, so keys can be revoked
+  fn-refuse-dotdot-home "$USER" "$USERHOME"
   FORCED_COMMAND="$(fn-forced-command "$USERHOME")" || exit 1
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
