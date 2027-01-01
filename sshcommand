@@ -204,6 +204,80 @@ fn-authorized-keys-error() {
   echo "Unable to update $l_userhome/.ssh/authorized_keys as $l_user (see the error above); if it is a permission error, make sure the home directory of $l_user (the directory it points at, if it is a symlink), its .ssh directory and .ssh/authorized_keys are owned and writable by $l_user"
 }
 
+fn-authorized-keys-match() {
+  declare desc="Prints dup when a line of the user's authorized_keys matches the regex or fixed string, none when no line does or the file is missing, and fails on any other result"
+  declare l_user="$1" l_userhome="$2" l_mode="$3" l_pattern="$4"
+  local l_result
+
+  # run as the user, the check answers explicitly, so a failed user switch is never read as no match
+  # shellcheck disable=SC2016
+  l_result="$(fn-run-as-user "$l_user" /bin/sh -c '
+    if [ ! -e "$1" ]; then
+      echo none
+      exit 0
+    fi
+    if [ "$2" = fixed ]; then
+      LC_ALL=C grep -q -F -e "$3" "$1"
+    else
+      LC_ALL=C grep -q -e "$3" "$1"
+    fi
+    status=$?
+    if [ "$status" -eq 0 ]; then
+      echo dup
+    elif [ "$status" -eq 1 ]; then
+      echo none
+    else
+      exit "$status"
+    fi
+  ' sh "$l_userhome/.ssh/authorized_keys" "$l_mode" "$l_pattern" </dev/null)" || return 1
+
+  case "$l_result" in
+    dup | none)
+      printf '%s\n' "$l_result"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+fn-escape-bre() {
+  declare desc="Prints the value with a backslash before each character that is special in a basic regular expression and before the optional sed delimiter, or fails when it contains a newline"
+  declare l_value="$1" l_delimiter="$2"
+  local LC_ALL=C
+  local l_char l_index l_escaped=""
+
+  if [[ "$l_value" == *$'\n'* ]]; then
+    return 1
+  fi
+
+  for ((l_index = 0; l_index < ${#l_value}; l_index++)); do
+    l_char="${l_value:l_index:1}"
+    case "$l_char" in
+      \\ | . | '*' | '[' | '^' | '$')
+        l_escaped+="\\$l_char"
+        ;;
+      *)
+        if [[ -n "$l_delimiter" ]] && [ "$l_char" = "$l_delimiter" ]; then
+          l_escaped+="\\"
+        fi
+        l_escaped+="$l_char"
+        ;;
+    esac
+  done
+  printf '%s' "$l_escaped"
+}
+
+fn-name-pattern() {
+  declare desc="Prints the basic regular expression matching the authorized_keys lines acl-add writes for the given name, escaping the optional sed delimiter, or fails when the name contains a newline"
+  declare l_name="$1" l_delimiter="$2"
+  local l_escaped
+
+  # the name ends at the first \" followed by a space, so until acl-add refuses quotes and backslashes in names (#308) a stored name containing \" and a space is also matched by the shorter name before it
+  l_escaped="$(fn-escape-bre "$l_name" "$l_delimiter")" || return 1
+  printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=\\\\\"$l_escaped\\\\\" "
+}
+
 fn-user-home() {
   declare desc="Prints the home directory in the passwd entry of the given user"
   declare l_user="$1"
@@ -324,7 +398,7 @@ sshcommand-create() {
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PREFIX NEW_KEY USERHOME
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PREFIX NAME_PATTERN USERHOME l_duplicate
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -334,9 +408,11 @@ sshcommand-acl-add() {
   FORCED_COMMAND="$(fn-forced-command "$USERHOME")" || exit 1
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
-  NEW_KEY=$(fn-run-as-user "$USER" grep "NAME=\\\\\"$NAME"\\\\\" "$USERHOME/.ssh/authorized_keys" </dev/null || true)
-  if [[ "$SSHCOMMAND_CHECK_DUPLICATE_NAME" == "true" ]] && [[ -n "$NEW_KEY" ]]; then
-    log-fail "Duplicate ssh key name"
+  if [[ "$SSHCOMMAND_CHECK_DUPLICATE_NAME" == "true" ]] && NAME_PATTERN="$(fn-name-pattern "$NAME")"; then
+    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "$NAME_PATTERN")" || log-fail "$ERROR_MESSAGE"
+    if [ "$l_duplicate" = dup ]; then
+      log-fail "Duplicate ssh key name"
+    fi
   fi
 
   if [[ -z "$KEY_FILE" ]]; then
@@ -355,8 +431,11 @@ sshcommand-acl-add() {
     log-fail "Invalid ssh public key"
   fi
 
-  if [[ "$SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT" == "true" ]] && fn-run-as-user "$USER" grep -qF "$FINGERPRINT" "$USERHOME/.ssh/authorized_keys" </dev/null; then
-    log-fail "Duplicate ssh public key specified"
+  if [[ "$SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT" == "true" ]]; then
+    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" fixed "$FINGERPRINT")" || log-fail "$ERROR_MESSAGE"
+    if [ "$l_duplicate" = dup ]; then
+      log-fail "Duplicate ssh public key specified"
+    fi
   fi
 
   ALLOWED_KEYS="${SSHCOMMAND_ALLOWED_KEYS:="no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding"}"
@@ -370,7 +449,7 @@ sshcommand-acl-add() {
 sshcommand-acl-remove() {
   declare desc="Removes SSH key by name"
   declare USER="$1" NAME="$2"
-  local ERROR_MESSAGE USERHOME
+  local ERROR_MESSAGE NAME_PATTERN USERHOME
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-remove" "$(fn-args "sshcommand-acl-remove")"
@@ -378,8 +457,11 @@ sshcommand-acl-remove() {
 
   USERHOME="$(fn-user-home "$USER")" || exit 1
 
+  # a name with a newline can never be on an authorized_keys line, so there is nothing to remove
+  NAME_PATTERN="$(fn-name-pattern "$NAME" /)" || return 0
+
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
-  fn-run-as-user "$USER" sed --in-place "/ NAME=\\\\\"$NAME\\\\\" /d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" env LC_ALL=C sed --in-place "/$NAME_PATTERN/d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
 }
 
@@ -446,7 +528,10 @@ sshcommand-list() {
       's/^command="FINGERPRINT=(\S+) NAME=(\\"|)(.*)\2 `.*",(\S+).*/\1 NAME="\3" SSHCOMMAND_ALLOWED_KEYS="\4"/p' \
       "$userhome/.ssh/authorized_keys")"
     if [[ -n "$NAME" ]]; then
-      echo "$OUTPUT" | grep "NAME=\"$NAME\""
+      # matched on the printed fields, so keys stored with an unquoted NAME are listed too
+      local l_escaped
+      l_escaped="$(fn-escape-bre "$NAME")" || return 1
+      echo "$OUTPUT" | LC_ALL=C grep -e "^[^ ][^ ]* NAME=\"$l_escaped\" SSHCOMMAND_ALLOWED_KEYS=\""
     else
       echo "$OUTPUT"
     fi

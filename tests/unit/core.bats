@@ -3,6 +3,8 @@
 load test_helper
 
 setup() {
+  # teardown removes SCRATCH_DIR, so only a directory made by make_scratch_dir in this test may be in it
+  SCRATCH_DIR=""
   create_user
   create_test_key "$TEST_KEY_NAME"
 }
@@ -24,6 +26,9 @@ teardown() {
   delete_user
   delete_test_keys
   rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig" "$TTY_PROBE" "$LINKED_FILE" "$LINKED_DIR"
+  if [[ -n "$SCRATCH_DIR" ]]; then
+    rm -rf "$SCRATCH_DIR"
+  fi
 }
 
 TARGET_DIR=/tmp/sshcommand-target
@@ -983,4 +988,210 @@ EOF
   login_with_key user1 "$(getent passwd "$TEST_USER" | cut -d: -f7)"
   assert_exit_status 1
   assert_output ""
+}
+
+# creates an empty directory owned by the test user in SCRATCH_DIR, removed by teardown
+make_scratch_dir() {
+  SCRATCH_DIR="$(mktemp -d /tmp/sshcommand-scratch.XXXXXX)"
+  chown "$TEST_USER" "$SCRATCH_DIR"
+}
+
+# creates the test key $2 and adds it under the name $1 with acl-add
+add_named_key() {
+  create_test_key "$2"
+  run sshcommand acl-add "$TEST_USER" "$1" "${TEST_KEY_DIR}/$2.pub"
+  echo "acl-add $1: status $status, output: $output"
+  assert_success
+}
+
+# prints the authorized_keys line that holds the public key of the test key $1
+authorized_keys_line() {
+  grep -F "$(cat "${TEST_KEY_DIR}/$1.pub")" "/home/${TEST_USER}/.ssh/authorized_keys"
+}
+
+@test "(core) sshcommand acl-remove (names with regex characters are literal)" {
+  add_named_key 'user[1]' key_user_bracket
+  add_named_key user1 key_user1
+  add_named_key 'deploy*' key_deploy_star
+  add_named_key deplo key_deplo
+  add_named_key a.b key_a_dot_b
+  add_named_key axb key_axb
+  {
+    authorized_keys_line key_user1
+    authorized_keys_line key_deplo
+    authorized_keys_line key_axb
+  } >"$TEST_KEY_DIR/expected_keys"
+
+  local name
+  for name in 'user[1]' 'deploy*' a.b; do
+    run sshcommand acl-remove "$TEST_USER" "$name"
+    echo "acl-remove $name: status $status, output: $output"
+    assert_success ""
+  done
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys does not hold exactly user1, deplo and axb"
+}
+
+@test "(core) sshcommand acl-remove (stored names with sed characters)" {
+  local names=('.*' 'user[' 'a/b' 'a\b' '^x$' '&' $'bad\xffbyte') name index=0
+  for name in "${names[@]}"; do
+    add_named_key "$name" "key_$index"
+    index=$((index + 1))
+  done
+  add_named_key keep key_keep
+  authorized_keys_line key_keep >"$TEST_KEY_DIR/expected_keys"
+
+  for name in "${names[@]}"; do
+    run sshcommand acl-remove "$TEST_USER" "$name"
+    echo "acl-remove $name: status $status, output: $output"
+    assert_success ""
+  done
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys does not hold exactly the keep key"
+}
+
+@test "(core) sshcommand acl-remove (absent names and sed commands remove nothing)" {
+  add_named_key alice key_alice
+  add_named_key bob key_bob
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  make_scratch_dir
+
+  local name
+  for name in '.*' 'user[' "trailing\\" $'alice\nbob' "x/d;e touch $SCRATCH_DIR/ran;#" "x/d;w $SCRATCH_DIR/written"; do
+    run sshcommand acl-remove "$TEST_USER" "$name"
+    echo "acl-remove $name: status $status, output: $output"
+    assert_success ""
+    cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "acl-remove $name changed authorized_keys"
+    # sed e would create $SCRATCH_DIR/ran, and sed w a file whose name starts with $SCRATCH_DIR/written
+    [[ -z "$(find "$SCRATCH_DIR" -mindepth 1)" ]] || flunk "acl-remove $name ran a command or wrote a file"
+  done
+}
+
+@test "(core) sshcommand acl-remove (only the acl-add position matches)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_comment
+  create_test_key key_options
+  create_test_key key_other
+  add_named_key target key_target
+  add_named_key target2 key_target2
+  cp "$authorized_keys" "$TEST_KEY_DIR/added_keys"
+
+  # the lines that hold the name elsewhere are written after the acl-add calls, so only acl-remove sees them
+  # shellcheck disable=SC2016
+  {
+    printf '%s NAME=\\"target\\" \n' "$(cat "${TEST_KEY_DIR}/key_comment.pub")"
+    printf 'no-pty,command="FINGERPRINT=%s NAME=\\"target\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" %s\n' "$(fingerprint_of "${TEST_KEY_DIR}/key_options.pub")" "$(cat "${TEST_KEY_DIR}/key_options.pub")"
+    cat "$TEST_KEY_DIR/added_keys"
+  } >"$authorized_keys"
+  {
+    printf '%s\r\n' "$(old_template_line other "${TEST_KEY_DIR}/key_other.pub")"
+    printf '# a last line without a final newline'
+  } >>"$authorized_keys"
+  grep -vF "$(authorized_keys_line key_target)" "$authorized_keys" >"$TEST_KEY_DIR/expected_keys" || true
+  truncate -s -1 "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-remove "$TEST_USER" target
+  echo "output: $output"
+  echo "status: $status"
+  assert_success ""
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys does not hold exactly the lines other than the target key"
+}
+
+@test "(core) sshcommand acl-add (duplicate check ignores regex matches)" {
+  add_named_key user1 key_user1
+  add_named_key 'user[1]' key_user_bracket
+  [[ -n "$(authorized_keys_line key_user_bracket)" ]] || flunk "the user[1] key was not added"
+}
+
+@test "(core) sshcommand acl-add (duplicate check finds a literal duplicate)" {
+  add_named_key 'user[1]' key_first
+  create_test_key key_second
+
+  run sshcommand acl-add "$TEST_USER" 'user[1]' "${TEST_KEY_DIR}/key_second.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "Duplicate ssh key name"
+  assert_equal 1 "$(wc -l <"/home/${TEST_USER}/.ssh/authorized_keys")"
+}
+
+@test "(core) sshcommand acl-add (duplicate check error stops acl-add)" {
+  mkdir -p "$LINKED_DIR"
+  printf '#!/bin/sh\necho "grep: simulated error" >&2\nexit 2\n' >"$LINKED_DIR/grep"
+  chmod 0755 "$LINKED_DIR/grep"
+
+  # fn-run-as-user runs the commands with a grep that always fails with status 2
+  run bash -c "source /usr/local/bin/sshcommand && fn-run-as-user() { shift; PATH=\"$LINKED_DIR:\$PATH\" \"\$@\"; } && sshcommand-acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "grep: simulated error"
+  assert_line "$(authorized_keys_error)"
+  assert_equal "" "$(cat "/home/${TEST_USER}/.ssh/authorized_keys")"
+}
+
+@test "(core) sshcommand acl-add (failed user switch in the duplicate check stops acl-add)" {
+  add_named_key user1 key_first
+  create_test_key key_second
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  make_scratch_dir
+
+  # the first fn-run-as-user call, the duplicate check, fails with status 1 the way a failed runuser or su does; later calls run normally
+  run bash -c "source /usr/local/bin/sshcommand && eval \"real-run-as-user() \$(declare -f fn-run-as-user | tail -n +2)\" && fn-run-as-user() { if [[ ! -e \"$SCRATCH_DIR/switched\" ]]; then touch \"$SCRATCH_DIR/switched\"; return 1; fi; real-run-as-user \"\$@\"; } && sshcommand-acl-add $TEST_USER user1 ${TEST_KEY_DIR}/key_second.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "$(authorized_keys_error)"
+  [[ -e "$SCRATCH_DIR/switched" ]] || flunk "the failing fn-run-as-user was not called"
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-add (failed user switch in the duplicate fingerprint check stops acl-add)" {
+  add_named_key user1 key_first
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  make_scratch_dir
+
+  # the fixed-string fingerprint check (fn-run-as-user USER /bin/sh -c SCRIPT sh FILE fixed FINGERPRINT) fails once with status 1 the way a failed runuser or su does; other calls run normally
+  run bash -c "source /usr/local/bin/sshcommand && eval \"real-run-as-user() \$(declare -f fn-run-as-user | tail -n +2)\" && fn-run-as-user() { if [[ \"\$7\" == fixed ]] && [[ \"\$8\" == \"$(fingerprint_of "${TEST_KEY_DIR}/key_first.pub")\" ]] && [[ ! -e \"$SCRATCH_DIR/failed\" ]]; then touch \"$SCRATCH_DIR/failed\"; return 1; fi; real-run-as-user \"\$@\"; } && sshcommand-acl-add $TEST_USER user2 ${TEST_KEY_DIR}/key_first.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "$(authorized_keys_error)"
+  [[ -e "$SCRATCH_DIR/failed" ]] || flunk "the fingerprint check was not the call that failed"
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand list (name filter is literal)" {
+  add_named_key 'user[1]' key_user_bracket
+  add_named_key user1 key_user1
+  add_named_key user key_user
+
+  run sshcommand list "$TEST_USER" 'user[1]'
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_user_bracket.pub") NAME=\"user[1]\" SSHCOMMAND_ALLOWED_KEYS=\"$DEFAULT_ALLOWED_KEYS\""
+
+  run sshcommand list "$TEST_USER" user
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_user.pub") NAME=\"user\" SSHCOMMAND_ALLOWED_KEYS=\"$DEFAULT_ALLOWED_KEYS\""
+
+  run sshcommand list "$TEST_USER" '.*'
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure ""
+
+  assert_equal 'user[1]' "$(sshcommand list "$TEST_USER" 'user[1]' json | jq -r '.[].name')"
+
+  # a stored name that starts with the filtered name followed by a quote is a different key
+  create_test_key key_quoted
+  old_template_line 'a\" b' "${TEST_KEY_DIR}/key_quoted.pub" >>"/home/${TEST_USER}/.ssh/authorized_keys"
+  run sshcommand list "$TEST_USER" "a\\"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure ""
+}
+
+@test "(core) sshcommand list (name filter shows unquoted names)" {
+  # baseline: passes before and after the literal name filter
+  cp tests/unit/fixtures/authorized_keys/input_variants "/home/${TEST_USER}/.ssh/authorized_keys"
+  run sshcommand list "$TEST_USER" without-quotes
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(grep -F 'NAME="without-quotes"' tests/unit/fixtures/authorized_keys/sshcommand_list_expected_output)"
 }
