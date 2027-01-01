@@ -349,24 +349,98 @@ fn-fingerprint-literal-pattern() {
   printf '%s' "\"FINGERPRINT=[Ss][Hh][Aa]256:$l_value "
 }
 
+fn-key-options-part() {
+  declare desc="Prints a part of the authorized_keys options grammar as a basic regular expression with one group, where % stands for a space or tab: quoted-value, the text of a quoted value before its closing quote; unquoted, unquoted text of an option before command=; unquoted-commas, unquoted text of the options after the command option"
+  declare l_part="$1"
+
+  # as in OpenSSH, fields end at a space or tab, and a backslash only escapes a quote that follows it, so a run of backslashes before a quote escapes the quote and never ends a value;
+  # every run of backslashes is followed by a character other than a backslash, so a quote after the runs below is never escaped
+  case "$l_part" in
+    quoted-value)
+      printf '%s' '[^"\\]*\(\\\\*[^\\][^"\\]*\)*'
+      ;;
+    unquoted)
+      # an unquoted comma ends the option
+      printf '%s' '[^%",\\]*\(\\\\*[^%\\,][^%",\\]*\)*'
+      ;;
+    unquoted-commas)
+      # up to the first unquoted space or tab
+      printf '%s' '[^%"\\]*\(\\\\*[^%\\][^%"\\]*\)*'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 fn-key-options-pattern() {
   declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line, an options field that holds a command option whose value starts with the optional regex, by default a quote and FINGERPRINT=, and the spaces and tabs after it; the option keyword is matched in any case, as sshd reads it; the regex must start at the opening quote and end at a character that is not a backslash"
   declare l_start="${1:-\"FINGERPRINT=}"
   local l_prefix l_quoted l_quoted_value l_suffix l_unquoted l_unquoted_commas
 
-  # as in OpenSSH, fields end at a space or tab (written % below), and a backslash only escapes a quote that follows it, so a run of backslashes before a quote escapes the quote and never ends a value;
-  # every run of backslashes is followed by a character other than a backslash, so a quote after the runs below is never escaped
-  l_quoted_value='[^"\\]*\(\\\\*[^\\][^"\\]*\)*'
+  # spaces and tabs are written % below
+  l_quoted_value="$(fn-key-options-part quoted-value)"
   l_quoted="\"$l_quoted_value\""
-  # unquoted text of an option before command=, where an unquoted comma ends the option
-  l_unquoted='[^%",\\]*\(\\\\*[^%\\,][^%",\\]*\)*'
-  # unquoted text of the options after the command option, up to the first unquoted space or tab
-  l_unquoted_commas='[^%"\\]*\(\\\\*[^%\\][^%"\\]*\)*'
+  l_unquoted="$(fn-key-options-part unquoted)"
+  l_unquoted_commas="$(fn-key-options-part unquoted-commas)"
   l_prefix="^[%]*\\($l_unquoted\\($l_quoted$l_unquoted\\)*,\\)*[Cc][Oo][Mm][Mm][Aa][Nn][Dd]="
   l_suffix="$l_quoted_value\"$l_unquoted_commas\\($l_quoted$l_unquoted_commas\\)*[%][%]*"
   # only the fixed parts have % replaced, so the caller's regex is used as given
   printf '%s' "${l_prefix//%/$' \t'}$l_start${l_suffix//%/$' \t'}"
 }
+
+fn-key-list-script() {
+  declare desc="Prints the sed script that prints, for each authorized_keys line starting with command=\"FINGERPRINT=, its line number and then x when list cannot read it, or q for a quoted name or l for an unquoted one, the fingerprint, the name, the options after the command option with their leading comma, the space or tab after the options and the rest of the line, which is never empty, each on its own line"
+  local l_line l_quoted_value l_unquoted_commas
+
+  l_quoted_value="$(fn-key-options-part quoted-value)"
+  l_unquoted_commas="$(fn-key-options-part unquoted-commas)"
+  # \1 is the command option's value, \3 the options after it, \8 the space or tab that ends the options field and \9 the rest of the line, which must hold the key;
+  # a quote-aware value ends where sshd ends it, so nothing from the key or its comment is read as a field
+  l_line="^command=\"\\($l_quoted_value\\)\"\\(,$l_unquoted_commas\\(\"$l_quoted_value\"$l_unquoted_commas\\)*\\)\\{0,1\\}\\([%]\\)[%]*\\([^%].*\\)\$"
+  l_line="${l_line//%/$' \t'}"
+
+  # the quoted name ends at the last \" followed by a space and a backtick, the start of the forced command, as acl-add writes it;
+  # the unquoted name ends where the legacy pattern of fn-name-pattern ends it, before the forced command that versions before 0.2.0 wrote at the end of the value
+  # shellcheck disable=SC2016
+  printf '%s\n' \
+    '/^command="FINGERPRINT=/!d' \
+    '=' \
+    'h' \
+    "s/$l_line/\\1/" \
+    't value' \
+    's/.*/x/p' \
+    'd' \
+    ':value' \
+    's/^FINGERPRINT=\([^ ][^ ]*\) NAME=\\"\(.*\)\\" `.*$/q\n\1\n\2/' \
+    't fields' \
+    's/^FINGERPRINT=\([^ ][^ ]*\) NAME=\(.*\) `cat [^`]*\/\.sshcommand` \$SSH_ORIGINAL_COMMAND$/l\n\1\n\2/' \
+    't fields' \
+    's/.*/x/p' \
+    'd' \
+    ':fields' \
+    'p' \
+    'g' \
+    "s/$l_line/\\3\\n\\8\\n\\9/" \
+    'p'
+}
+
+fn-authorized-keys-nul-cut() (
+  declare desc="Prints the file with each line cut at its first NUL byte, as sshd reads the lines of authorized_keys, or fails when the file cannot be read"
+  declare l_file="$1"
+  local l_dir
+
+  l_dir="$(mktemp -d "/tmp/sshcommand-list.XXXXXX")" || exit 1
+  # shellcheck disable=SC2064
+  trap "rm -rf '$l_dir'" EXIT
+  # the file is read once, so the pieces and their marks below always come from the same content
+  cat -- "$l_file" >"$l_dir/file" || exit 1
+  # every NUL byte ends a piece, and the marks, made from a copy in which every other byte is a, say which piece starts a line (k) and which follows a NUL byte (d);
+  # sed never reads a NUL byte, and no byte of the file can be taken for a mark
+  LC_ALL=C tr '\000' '\n' <"$l_dir/file" >"$l_dir/pieces" || exit 1
+  LC_ALL=C tr -c '\000\n' a <"$l_dir/file" | LC_ALL=C tr '\000' N | LC_ALL=C sed -e 's/a//g' -e 's/N/\nd/g' -e 's/^/k/' >"$l_dir/marks" || exit 1
+  LC_ALL=C paste -d ' ' "$l_dir/marks" "$l_dir/pieces" | LC_ALL=C sed -n 's/^k //p'
+)
 
 fn-key-field-pattern() {
   declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line whose options hold a command option starting with FINGERPRINT=, the key type and the given base64 key, escaping the optional sed delimiter; fails when the key is not base64"
@@ -790,6 +864,7 @@ sshcommand-acl-remove-by-fingerprint() {
 sshcommand-list() {
   declare desc="Lists SSH keys by user, an optional name and a optional output format (JSON)"
   declare userhome USER="$1" NAME="$2" OUTPUT_TYPE="${3:-$2}"
+  local l_count=0 l_file l_fingerprint l_form l_json="" l_lines=() l_name l_number l_options l_parsed l_rest l_script l_space
   [[ -z "$USER" ]] && log-fail "Usage: sshcommand list" "$(fn-args "sshcommand-list")"
   SSHCOMMAND_IGNORE_LIST_WARNINGS="${SSHCOMMAND_IGNORE_LIST_WARNINGS:-false}"
 
@@ -818,29 +893,53 @@ sshcommand-list() {
     return 1
   fi
 
-  if [[ -n "$OUTPUT_TYPE" ]] && [[ "$OUTPUT_TYPE" == "json" ]]; then
-    data=$(sed --silent --regexp-extended \
-      's/^command="FINGERPRINT=(\S+) NAME=(\\"|)(.*)\2 `.*",(\S+) (.*)/{ "fingerprint": "\1", "name": "\3", "SSHCOMMAND_ALLOWED_KEYS": "\4", "public-key": "\5" }/p' \
-      "$userhome/.ssh/authorized_keys" | tr '\n' ',' | sed '$s/,$/\n/')
+  l_file="$userhome/.ssh/authorized_keys"
+  l_script="$(fn-key-list-script)"
+  # every byte is matched, whatever the locale
+  # each line is read up to its first NUL byte, as sshd reads it, so sed and bash never see a NUL
+  l_parsed="$(fn-authorized-keys-nul-cut "$l_file" | LC_ALL=C sed -n -e "$l_script")" || log-fail "Unable to read $l_file"
 
-    if [[ -n "$NAME" ]]; then
-      echo "[${data}]" | jq -cM --arg NAME "$NAME" 'map( select (.name == $NAME) )'
-    else
-      echo "[${data}]"
+  # each field is on its own line, as no line of the file holds a newline
+  while IFS= read -r l_number && IFS= read -r l_form; do
+    if [ "$l_form" != x ]; then
+      { IFS= read -r l_fingerprint && IFS= read -r l_name && IFS= read -r l_options && IFS= read -r l_space && IFS= read -r l_rest; } || log-fail "Unable to read $l_file"
+      # an unquoted name is only listed where acl-remove matches it: options exactly as versions before 0.2.0 wrote them, then a space, and no \" at the start of the name
+      # a carriage return alone, from a CRLF line, is not a key
+      if [ "$l_rest" = $'\r' ]; then
+        l_form=x
+      elif [ "$l_form" = l ] && { [ "$l_options" != ",no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding" ] || [ "$l_space" != " " ] || [[ "$l_name" == '\"'* ]]; }; then
+        l_form=x
+      fi
     fi
-  else
-    OUTPUT="$(sed --silent --regexp-extended \
-      's/^command="FINGERPRINT=(\S+) NAME=(\\"|)(.*)\2 `.*",(\S+).*/\1 NAME="\3" SSHCOMMAND_ALLOWED_KEYS="\4"/p' \
-      "$userhome/.ssh/authorized_keys")"
-    if [[ -n "$NAME" ]]; then
-      # matched on the printed fields, so keys stored with an unquoted NAME are listed too
-      local l_escaped
-      l_escaped="$(fn-escape-bre "$NAME")" || return 1
-      echo "$OUTPUT" | LC_ALL=C grep -e "^[^ ][^ ]* NAME=\"$l_escaped\" SSHCOMMAND_ALLOWED_KEYS=\""
-    else
-      echo "$OUTPUT"
+    if [ "$l_form" = x ]; then
+      log-warn "$l_file line $l_number holds a FINGERPRINT= command that list cannot read, skipping it; remove its key with acl-remove-by-fingerprint or edit the line by hand"
+      continue
     fi
+
+    # nocasematch makes [[ == ]] ignore case, so compare the name with [ = ]
+    if [[ -n "$NAME" ]] && ! [ "$l_name" = "$NAME" ]; then
+      continue
+    fi
+    l_options="${l_options#,}"
+    l_count=$((l_count + 1))
+    l_lines+=("$l_fingerprint NAME=\"$l_name\" SSHCOMMAND_ALLOWED_KEYS=\"$l_options\"")
+    l_json+="$l_fingerprint"$'\n'"$l_name"$'\n'"$l_options"$'\n'"$l_rest"$'\n'
+  done <<<"$l_parsed"
+
+  if [[ -n "$OUTPUT_TYPE" ]] && [[ "$OUTPUT_TYPE" == "json" ]]; then
+    # jq escapes every value, so no field of a line can add, change or break another
+    printf '%s' "$l_json" | jq -nrR --arg filtered "${NAME:+true}" '
+      [inputs] | [range(0; length; 4) as $i | { "fingerprint": .[$i], "name": .[$i + 1], "SSHCOMMAND_ALLOWED_KEYS": .[$i + 2], "public-key": .[$i + 3] }]
+      | if $filtered == "true" then tojson
+        else "[" + (map("{ \"fingerprint\": \(.fingerprint | tojson), \"name\": \(.name | tojson), \"SSHCOMMAND_ALLOWED_KEYS\": \(.SSHCOMMAND_ALLOWED_KEYS | tojson), \"public-key\": \(.["public-key"] | tojson) }") | join(",")) + "]"
+        end'
+    return
   fi
+
+  if [[ -n "$NAME" ]] && [[ "$l_count" -eq 0 ]]; then
+    return 1
+  fi
+  printf '%s\n' "${l_lines[@]}"
 }
 
 sshcommand-help() {
