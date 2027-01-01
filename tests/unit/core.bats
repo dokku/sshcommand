@@ -8,6 +8,12 @@ setup() {
 }
 
 teardown() {
+  local moved_home
+  for moved_home in "$SPACE_HOME" "$QUOTE_HOME" "$BACKSLASH_HOME"; do
+    if [[ -d "$moved_home" ]]; then
+      usermod -m -d "/home/${TEST_USER}" "$TEST_USER"
+    fi
+  done
   if [[ "$(getent passwd "$TEST_USER" | cut -d: -f6)" != "/home/${TEST_USER}" ]]; then
     usermod -d "/home/${TEST_USER}" "$TEST_USER"
   fi
@@ -17,12 +23,18 @@ teardown() {
   fi
   delete_user
   delete_test_keys
-  rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig" "$TTY_PROBE"
+  rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig" "$TTY_PROBE" "$LINKED_FILE" "$LINKED_DIR"
 }
 
 TARGET_DIR=/tmp/sshcommand-target
 TTY_PROBE=/tmp/sshcommand-tty-probe.sh
 REAL_HOME=/tmp/sshcommand-real-home
+SPACE_HOME="/tmp/sshcommand home"
+QUOTE_HOME="/tmp/sshcommand'home"
+BACKSLASH_HOME='/tmp/sshcommand\thome'
+LINKED_FILE=/tmp/sshcommand-linked
+LINKED_DIR=/tmp/sshcommand-linked-dir
+DEFAULT_ALLOWED_KEYS=no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding
 
 setup_target() {
   rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig"
@@ -57,6 +69,40 @@ link_ssh_dir_to_target() {
 
 authorized_keys_error() {
   echo "Unable to update /home/${TEST_USER}/.ssh/authorized_keys as ${TEST_USER} (see the error above); if it is a permission error, make sure the home directory of ${TEST_USER} (the directory it points at, if it is a symlink), its .ssh directory and .ssh/authorized_keys are owned and writable by ${TEST_USER}"
+}
+
+user_home() {
+  getent passwd "$TEST_USER" | cut -d: -f6
+}
+
+# runs the forced command of the key named $1 the way sshd does, with the shell $2 and SSH_ORIGINAL_COMMAND="echo escaped"; $3 is an optional run status check such as -127
+login_with_key() {
+  local name="$1" shell="$2" status_check="$3" home line cmd
+  home="$(user_home)"
+  line="$(grep -F "NAME=\\\"$name\\\" " "$home/.ssh/authorized_keys")"
+  cmd="${line#command=\"}"
+  cmd="${cmd%\",*}"
+  cmd="${cmd//\\\"/\"}"
+  # shellcheck disable=SC2016
+  run ${status_check:+"$status_check"} bash -c 'cd "$1" && exec runuser -u "$2" -- env -i PATH=/usr/bin:/bin HOME="$1" SSH_ORIGINAL_COMMAND="echo escaped" "$3" -c "$4"' _ "$home" "$TEST_USER" "$shell" "$cmd"
+  echo "login $name with $shell: status $status, output: $output"
+}
+
+fingerprint_of() {
+  ssh-keygen -lf "$1" | awk '{print $2}'
+}
+
+# prints an authorized_keys line in the format written by older versions of acl-add
+old_template_line() {
+  # shellcheck disable=SC2016
+  printf 'command="FINGERPRINT=%s NAME=\\"%s\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",%s %s\n' "$(fingerprint_of "$2")" "$1" "$TEST_USER" "$DEFAULT_ALLOWED_KEYS" "$(cat "$2")"
+}
+
+# runs fn-user-home for user $1 with getent stubbed to print $2, or to fail when $2 is empty; $3 is an optional command run first
+user_home_with_entry() {
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && '"${3:-true}"' && entry="$2" && getent() { [ -n "$entry" ] || return 2; printf "%s\n" "$entry"; } && fn-user-home "$1"' _ "$1" "$2"
+  echo "fn-user-home $1 with [$2]: status $status, output: $output"
 }
 
 check_authorized_keys_entry() {
@@ -246,6 +292,10 @@ check_custom_allowed_keys() {
     "$(ssh-keygen -l -f "/home/${TEST_USER}/.ssh/authorized_keys" | awk '{print $2}') NAME=\"user1\" SSHCOMMAND_ALLOWED_KEYS=\"keys-user1\"" \
     "$(sshcommand list "$TEST_USER")"
 
+  assert_equal \
+    "$(jq -cn --arg fingerprint "$(fingerprint_of "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub")" --arg key "$(cat "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub")" '[{ "fingerprint": $fingerprint, "name": "user1", "SSHCOMMAND_ALLOWED_KEYS": "keys-user1", "public-key": $key }]')" \
+    "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+
   run bash -c "sshcommand acl-remove $TEST_USER user1 && sshcommand list"
   echo "output: $output"
   echo "status: $status"
@@ -372,8 +422,10 @@ check_custom_allowed_keys() {
   run bash -c "sshcommand create $TEST_USER /usr/bin/dokku"
   echo "output: $output"
   echo "status: $status"
-  assert_failure
-  assert_line "Unable to write /home/${TEST_USER}/.sshcommand as ${TEST_USER} (see the error above); if it is a permission error, make sure /home/${TEST_USER}/.sshcommand is owned and writable by ${TEST_USER}"
+  assert_success
+  [[ -f "/home/${TEST_USER}/.sshcommand" ]] && [[ ! -L "/home/${TEST_USER}/.sshcommand" ]] || flunk ".sshcommand is not a regular file"
+  assert_equal "/usr/bin/dokku" "$(cat "/home/${TEST_USER}/.sshcommand")"
+  assert_equal "$TEST_USER 644" "$(stat -c '%U %a' "/home/${TEST_USER}/.sshcommand")"
   assert_target_unchanged
 }
 
@@ -582,4 +634,353 @@ EOF
   assert_failure
   assert_line "$(authorized_keys_error)"
   assert_equal "" "$(cat "/home/${TEST_USER}/.ssh/authorized_keys")"
+}
+
+@test "(core) sshcommand acl-add (runs the stored command with its arguments)" {
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  local shell
+  for shell in bash sh; do
+    printf '%s\n' 'printf %s| fixed' >"/home/${TEST_USER}/.sshcommand"
+    login_with_key user1 "$shell"
+    assert_success "fixed|echo|escaped|"
+
+    printf 'printf %%s|\nfixed\n  second\n\n' >"/home/${TEST_USER}/.sshcommand"
+    login_with_key user1 "$shell"
+    assert_success "fixed|second|echo|escaped|"
+
+    printf 'printf %%s| fixed\r\n' >"/home/${TEST_USER}/.sshcommand"
+    login_with_key user1 "$shell"
+    assert_success $'fixed\r|echo|escaped|'
+  done
+}
+
+@test "(core) sshcommand acl-add (fails closed when .sshcommand has no command)" {
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  local shell state
+  for shell in bash sh; do
+    for state in missing empty blank unreadable directory; do
+      rm -rf "/home/${TEST_USER}/.sshcommand"
+      case "$state" in
+        empty) : >"/home/${TEST_USER}/.sshcommand" ;;
+        blank) printf '  \n\t\n\n' >"/home/${TEST_USER}/.sshcommand" ;;
+        unreadable)
+          echo 'printf %s|' >"/home/${TEST_USER}/.sshcommand"
+          chmod 000 "/home/${TEST_USER}/.sshcommand"
+          ;;
+        directory) mkdir "/home/${TEST_USER}/.sshcommand" ;;
+      esac
+      echo "state: $state"
+      login_with_key user1 "$shell"
+      assert_exit_status 1
+      assert_output ""
+    done
+  done
+
+  rm -rf "/home/${TEST_USER}/.sshcommand"
+  printf '\0\0\n' >"/home/${TEST_USER}/.sshcommand"
+  login_with_key user1 sh
+  assert_exit_status 1
+  assert_output ""
+  login_with_key user1 bash
+  assert_exit_status 1
+  assert_output "bash: line 1: warning: command substitution: ignored null byte in input"
+}
+
+@test "(core) sshcommand acl-add (a carriage return in .sshcommand is a program word)" {
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  bats_require_minimum_version 1.5.0
+  printf '\r\n' >"/home/${TEST_USER}/.sshcommand"
+  login_with_key user1 bash -127
+  assert_exit_status 127
+  [[ "$output" != *escaped* ]] || flunk "SSH_ORIGINAL_COMMAND ran"
+  login_with_key user1 sh -127
+  assert_exit_status 127
+  [[ "$output" != *escaped* ]] || flunk "SSH_ORIGINAL_COMMAND ran"
+}
+
+@test "(core) sshcommand acl-add (home directory with a space)" {
+  usermod -m -d "$SPACE_HOME" "$TEST_USER"
+
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  printf '%s\n' 'printf %s| fixed' >"$SPACE_HOME/.sshcommand"
+  login_with_key user1 bash
+  assert_success "fixed|echo|escaped|"
+  login_with_key user1 sh
+  assert_success "fixed|echo|escaped|"
+}
+
+@test "(core) sshcommand acl-add (refuses a home with a quote)" {
+  usermod -m -d "$QUOTE_HOME" "$TEST_USER"
+  cp "$QUOTE_HOME/.ssh/authorized_keys" "$TEST_KEY_DIR/orig-keys"
+
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "Unable to add a key: the home directory $QUOTE_HOME contains a quote, backslash, backtick or newline"
+  cmp "$TEST_KEY_DIR/orig-keys" "$QUOTE_HOME/.ssh/authorized_keys" || flunk "authorized_keys changed"
+  rm -f "$TEST_KEY_DIR/orig-keys"
+}
+
+@test "(core) sshcommand acl-add (refuses a home with a backslash)" {
+  usermod -m -d "$BACKSLASH_HOME" "$TEST_USER"
+  cp "$BACKSLASH_HOME/.ssh/authorized_keys" "$TEST_KEY_DIR/orig-keys"
+
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "Unable to add a key: the home directory $BACKSLASH_HOME contains a quote, backslash, backtick or newline"
+  cmp "$TEST_KEY_DIR/orig-keys" "$BACKSLASH_HOME/.ssh/authorized_keys" || flunk "authorized_keys changed"
+  [[ ! -e $'/tmp/sshcommand\thome' ]] || flunk "a mangled home path was created"
+  rm -f "$TEST_KEY_DIR/orig-keys"
+}
+
+@test "(core) sshcommand acl-remove (old and new forced commands)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key old_key
+  create_test_key new_key
+  create_test_key plain_key
+  create_test_key keep_key
+
+  old_template_line old-user "${TEST_KEY_DIR}/old_key.pub" >"$authorized_keys"
+  run bash -c "sshcommand acl-add $TEST_USER new-user ${TEST_KEY_DIR}/new_key.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  cat "${TEST_KEY_DIR}/plain_key.pub" >>"$authorized_keys"
+  old_template_line keep-user "${TEST_KEY_DIR}/keep_key.pub" >>"$authorized_keys"
+
+  run bash -c "sshcommand list $TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  assert_output "$(printf '%s NAME="%s" SSHCOMMAND_ALLOWED_KEYS="%s"\n' \
+    "$(fingerprint_of "${TEST_KEY_DIR}/old_key.pub")" old-user "$DEFAULT_ALLOWED_KEYS" \
+    "$(fingerprint_of "${TEST_KEY_DIR}/new_key.pub")" new-user "$DEFAULT_ALLOWED_KEYS" \
+    "$(fingerprint_of "${TEST_KEY_DIR}/keep_key.pub")" keep-user "$DEFAULT_ALLOWED_KEYS")"
+
+  assert_equal \
+    "$(jq -cn --arg fingerprint "$(fingerprint_of "${TEST_KEY_DIR}/new_key.pub")" --arg options "$DEFAULT_ALLOWED_KEYS" --arg key "$(cat "${TEST_KEY_DIR}/new_key.pub")" '[{ "fingerprint": $fingerprint, "name": "new-user", "SSHCOMMAND_ALLOWED_KEYS": $options, "public-key": $key }]')" \
+    "$(sshcommand list "$TEST_USER" new-user json)"
+
+  run bash -c "sshcommand acl-remove $TEST_USER new-user"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  run bash -c "sshcommand acl-remove-by-fingerprint $TEST_USER $(fingerprint_of "${TEST_KEY_DIR}/old_key.pub")"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  {
+    cat "${TEST_KEY_DIR}/plain_key.pub"
+    old_template_line keep-user "${TEST_KEY_DIR}/keep_key.pub"
+  } >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys does not hold exactly the unrelated keys"
+}
+
+@test "(core) sshcommand create (replaces .sshcommand by rename)" {
+  local inode
+  inode="$(stat -c '%i' "/home/${TEST_USER}/.sshcommand")"
+
+  run bash -c "sshcommand create $TEST_USER 'printf %s|'"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  assert_equal "printf %s|" "$(cat "/home/${TEST_USER}/.sshcommand")"
+  assert_equal "$TEST_USER" "$(stat -c '%U' "/home/${TEST_USER}/.sshcommand")"
+  [[ "$(stat -c '%i' "/home/${TEST_USER}/.sshcommand")" != "$inode" ]] || flunk ".sshcommand was rewritten in place"
+  assert_equal "" "$(find "/home/${TEST_USER}" -maxdepth 1 -name '.sshcommand.*')"
+}
+
+@test "(core) sshcommand create (keeps the mode of an existing .sshcommand)" {
+  chmod 0600 "/home/${TEST_USER}/.sshcommand"
+
+  run bash -c "sshcommand create $TEST_USER /usr/bin/dokku"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  assert_equal "600 /usr/bin/dokku" "$(stat -c '%a' "/home/${TEST_USER}/.sshcommand") $(cat "/home/${TEST_USER}/.sshcommand")"
+
+  rm -f "/home/${TEST_USER}/.sshcommand"
+  run bash -c "sshcommand create $TEST_USER ls"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  assert_equal "644 ls" "$(stat -c '%a' "/home/${TEST_USER}/.sshcommand") $(cat "/home/${TEST_USER}/.sshcommand")"
+}
+
+@test "(core) sshcommand create (failed replacement keeps .sshcommand)" {
+  chmod 0555 "/home/${TEST_USER}"
+
+  run bash -c "sshcommand create $TEST_USER /usr/bin/dokku"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "Unable to write /home/${TEST_USER}/.sshcommand as ${TEST_USER} (see the error above); if it is a permission error, make sure ${TEST_USER} has write and search permission on /home/${TEST_USER} (the directory it points at, if it is a symlink), since .sshcommand is replaced by a new file"
+  assert_equal "ls" "$(cat "/home/${TEST_USER}/.sshcommand")"
+  assert_equal "" "$(find "/home/${TEST_USER}" -maxdepth 1 -name '.sshcommand.*')"
+}
+
+@test "(core) sshcommand create (.sshcommand symlink to a writable file)" {
+  echo old >"$LINKED_FILE"
+  chown "$TEST_USER" "$LINKED_FILE"
+  rm -f "/home/${TEST_USER}/.sshcommand"
+  ln -s "$LINKED_FILE" "/home/${TEST_USER}/.sshcommand"
+
+  run bash -c "sshcommand create $TEST_USER /usr/bin/dokku"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  [[ -f "/home/${TEST_USER}/.sshcommand" ]] && [[ ! -L "/home/${TEST_USER}/.sshcommand" ]] || flunk ".sshcommand is not a regular file"
+  assert_equal "/usr/bin/dokku" "$(cat "/home/${TEST_USER}/.sshcommand")"
+  assert_equal "old" "$(cat "$LINKED_FILE")"
+}
+
+@test "(core) sshcommand create (.sshcommand is a directory)" {
+  local write_error="Unable to write /home/${TEST_USER}/.sshcommand as ${TEST_USER} (see the error above); if it is a permission error, make sure ${TEST_USER} has write and search permission on /home/${TEST_USER} (the directory it points at, if it is a symlink), since .sshcommand is replaced by a new file"
+  mkdir "$LINKED_DIR"
+  chown "$TEST_USER" "$LINKED_DIR"
+  rm -f "/home/${TEST_USER}/.sshcommand"
+  ln -s "$LINKED_DIR" "/home/${TEST_USER}/.sshcommand"
+
+  run bash -c "sshcommand create $TEST_USER /usr/bin/dokku"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "/home/${TEST_USER}/.sshcommand is a directory"
+  assert_line "$write_error"
+  [[ -L "/home/${TEST_USER}/.sshcommand" ]] || flunk "the symlink was replaced"
+  assert_equal "" "$(ls -A "$LINKED_DIR")"
+
+  rm -f "/home/${TEST_USER}/.sshcommand"
+  mkdir "/home/${TEST_USER}/.sshcommand"
+  chown "$TEST_USER" "/home/${TEST_USER}/.sshcommand"
+  run bash -c "sshcommand create $TEST_USER /usr/bin/dokku"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "/home/${TEST_USER}/.sshcommand is a directory"
+  assert_line "$write_error"
+  assert_equal "" "$(ls -A "/home/${TEST_USER}/.sshcommand")"
+}
+
+@test "(core) sshcommand create (rejects a blank command)" {
+  run bash -c "sshcommand create $TEST_USER '   '"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  [[ "${lines[0]}" == "Usage: sshcommand create"* ]] || flunk "missing usage message"
+
+  run bash -c "sshcommand create $TEST_USER \$'\\t\\n'"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  [[ "${lines[0]}" == "Usage: sshcommand create"* ]] || flunk "missing usage message"
+  assert_equal "ls" "$(cat "/home/${TEST_USER}/.sshcommand")"
+}
+
+@test "(core) sshcommand create (writes a command that looks like an echo option)" {
+  run bash -c "sshcommand create $TEST_USER -n"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  assert_equal "-n" "$(cat "/home/${TEST_USER}/.sshcommand")"
+}
+
+@test "(core) fn-user-home (passwd entries)" {
+  run bash -c "source /usr/local/bin/sshcommand && fn-user-home $TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "/home/${TEST_USER}"
+
+  user_home_with_entry "$TEST_USER" ""
+  assert_failure "\"$TEST_USER\" is not a user on this system"
+
+  user_home_with_entry "$TEST_USER" "$(printf '%s:x:1000:1000::/home/a:/bin/sh\n%s:x:1000:1000::/home/b:/bin/sh' "$TEST_USER" "$TEST_USER")"
+  assert_failure "\"$TEST_USER\" is not a user on this system"
+
+  user_home_with_entry "$TEST_USER" "$TEST_USER:x:1000:1000::/home/a"
+  assert_failure "Unable to read the passwd entry of \"$TEST_USER\""
+
+  user_home_with_entry "$TEST_USER" "$TEST_USER:x:1000:1000::/home/a:/bin/sh:extra"
+  assert_failure "Unable to read the passwd entry of \"$TEST_USER\""
+
+  user_home_with_entry 0 "root:x:0:0:root:/root:/bin/bash"
+  assert_failure "\"0\" is not a user on this system"
+
+  user_home_with_entry "$TEST_USER" "SSHCOMMAND_USER:x:1000:1000::/home/a:/bin/sh"
+  assert_failure "\"$TEST_USER\" is not a user on this system"
+
+  user_home_with_entry "$TEST_USER" "$TEST_USER:x:1000:1000:::/bin/sh"
+  assert_failure "The home directory of \"$TEST_USER\" in passwd is not an absolute path: "
+
+  user_home_with_entry "$TEST_USER" "$TEST_USER:x:1000:1000::home/a:/bin/sh"
+  assert_failure "The home directory of \"$TEST_USER\" in passwd is not an absolute path: home/a"
+
+  user_home_with_entry "$TEST_USER" "$TEST_USER:x:1000:1000::/tmp/a\\tb:/bin/sh"
+  assert_success '/tmp/a\tb'
+
+  user_home_with_entry "$TEST_USER" "$TEST_USER:x:1000:1000::/tmp/a\\tb:/bin/sh" "shopt -s xpg_echo"
+  assert_success '/tmp/a\tb'
+}
+
+@test "(core) sshcommand acl-add (unknown user)" {
+  run bash -c "sshcommand acl-add sshcommand_missing_user user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "\"sshcommand_missing_user\" is not a user on this system"
+}
+
+@test "(core) sshcommand create (failed rename keeps .sshcommand)" {
+  local inode
+  inode="$(stat -c '%i' "/home/${TEST_USER}/.sshcommand")"
+  mkdir -p "$LINKED_DIR"
+  printf '#!/bin/sh\nexit 1\n' >"$LINKED_DIR/mv"
+  chmod 0755 "$LINKED_DIR/mv"
+
+  # fn-run-as-user runs the commands with an mv that always fails, so the temporary file exists when the rename fails
+  run bash -c "source /usr/local/bin/sshcommand && fn-run-as-user() { shift; PATH=\"$LINKED_DIR:\$PATH\" \"\$@\"; } && sshcommand-create $TEST_USER /usr/bin/dokku"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "Unable to write /home/${TEST_USER}/.sshcommand as ${TEST_USER} (see the error above); if it is a permission error, make sure ${TEST_USER} has write and search permission on /home/${TEST_USER} (the directory it points at, if it is a symlink), since .sshcommand is replaced by a new file"
+  assert_equal "ls" "$(cat "/home/${TEST_USER}/.sshcommand")"
+  assert_equal "$inode" "$(stat -c '%i' "/home/${TEST_USER}/.sshcommand")"
+  assert_equal "" "$(find "/home/${TEST_USER}" -maxdepth 1 -name '.sshcommand.*')"
+}
+
+@test "(core) sshcommand acl-add (fails closed for a blank .sshcommand with zsh as the login shell)" {
+  if ! command -v zsh >/dev/null; then
+    skip "zsh is not installed"
+  fi
+  usermod -s "$(command -v zsh)" "$TEST_USER"
+
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  printf '  \n\t\n\n' >"/home/${TEST_USER}/.sshcommand"
+  login_with_key user1 "$(getent passwd "$TEST_USER" | cut -d: -f7)"
+  assert_exit_status 1
+  assert_output ""
 }

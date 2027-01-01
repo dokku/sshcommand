@@ -204,6 +204,53 @@ fn-authorized-keys-error() {
   echo "Unable to update $l_userhome/.ssh/authorized_keys as $l_user (see the error above); if it is a permission error, make sure the home directory of $l_user (the directory it points at, if it is a symlink), its .ssh directory and .ssh/authorized_keys are owned and writable by $l_user"
 }
 
+fn-user-home() {
+  declare desc="Prints the home directory in the passwd entry of the given user"
+  declare l_user="$1"
+  local l_colons l_entry l_home l_name
+
+  if ! l_entry="$(getent passwd "$l_user")" || [[ -z "$l_entry" ]] || [[ "$l_entry" == *$'\n'* ]]; then
+    echo "\"$l_user\" is not a user on this system" 1>&2
+    return 1
+  fi
+
+  l_colons="${l_entry//[^:]/}"
+  if [[ "${#l_colons}" -ne 6 ]]; then
+    echo "Unable to read the passwd entry of \"$l_user\"" 1>&2
+    return 1
+  fi
+
+  IFS=: read -r l_name _ _ _ _ l_home _ <<<"$l_entry"
+  # nocasematch makes [[ == ]] ignore case, so compare the name with [ = ]
+  if ! [ "$l_name" = "$l_user" ]; then
+    echo "\"$l_user\" is not a user on this system" 1>&2
+    return 1
+  fi
+
+  if [[ "$l_home" != /* ]]; then
+    printf '%s\n' "The home directory of \"$l_user\" in passwd is not an absolute path: $l_home" 1>&2
+    return 1
+  fi
+  printf '%s\n' "$l_home"
+}
+
+fn-forced-command() {
+  declare desc="Prints the command substitution that outputs the user's .sshcommand, or false when it cannot be read or holds no command"
+  declare l_userhome="$1"
+  local l_path
+
+  if [[ "$l_userhome" == *[\'\"\`\\]* ]] || [[ "$l_userhome" == *$'\n'* ]]; then
+    printf '%s\n' "Unable to add a key: the home directory $l_userhome contains a quote, backslash, backtick or newline" 1>&2
+    return 1
+  fi
+
+  l_path="'$l_userhome/.sshcommand'"
+  # reads the file once and prints it, or prints false when it cannot be read or has no word to run, so SSH_ORIGINAL_COMMAND never becomes the program;
+  # the words are counted on a command substitution because zsh does not split an unquoted variable
+  # shellcheck disable=SC2016
+  printf '%s' '`set -f; if c=$(cat '"$l_path"' 2>/dev/null) && set -- $(printf %s \"$c\") && [ $# -gt 0 ]; then printf %s \"$c\"; else echo false; fi`'
+}
+
 log-fail() {
   declare desc="Log fail formatter"
   echo "$@" 1>&2
@@ -225,9 +272,9 @@ log-verbose() {
 sshcommand-create() {
   declare desc="Creates a local system user and installs sshcommand skeleton"
   declare USER="$1" COMMAND="$2"
-  local ERROR_MESSAGE USERHOME
+  local ERROR_MESSAGE USERHOME l_replace_script
 
-  if [[ -z "$USER" ]] || [[ -z "$COMMAND" ]]; then
+  if [[ -z "$USER" ]] || [[ -z "${COMMAND//[[:space:]]/}" ]]; then
     log-fail "Usage: sshcommand create" "$(fn-args "sshcommand-create")"
   fi
 
@@ -237,7 +284,7 @@ sshcommand-create() {
     fn-adduser "$USER"
   fi
 
-  USERHOME=$(sh -c "echo ~$USER")
+  USERHOME="$(fn-user-home "$USER")" || exit 1
   # a trailing slash would make chown follow a home directory that is a symlink
   while [[ "$USERHOME" == */ ]] && [[ "$USERHOME" != "/" ]]; do
     USERHOME="${USERHOME%/}"
@@ -252,21 +299,39 @@ sshcommand-create() {
   fn-run-as-user "$USER" mkdir -p "$USERHOME/.ssh" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" touch "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
-  echo "$COMMAND" | fn-run-as-user "$USER" tee "$USERHOME/.sshcommand" >/dev/null \
-    || log-fail "Unable to write $USERHOME/.sshcommand as $USER (see the error above); if it is a permission error, make sure $USERHOME/.sshcommand is owned and writable by $USER"
+  # shellcheck disable=SC2016
+  l_replace_script='
+    if [ -d "$1" ]; then
+      printf "%s is a directory\n" "$1" >&2
+      exit 1
+    fi
+    mode=644
+    if [ -f "$1" ] && [ ! -L "$1" ]; then
+      mode="$(stat -c %a "$1")" || exit 1
+    fi
+    tmp="$(mktemp "$1.XXXXXX")" || exit 1
+    if cat >"$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$1"; then
+      exit 0
+    fi
+    rm -f "$tmp"
+    exit 1
+  '
+  # a new file renamed over the old one, so logins never read a truncated .sshcommand
+  printf '%s\n' "$COMMAND" | fn-run-as-user "$USER" /bin/sh -c "$l_replace_script" sh "$USERHOME/.sshcommand" >/dev/null \
+    || log-fail "Unable to write $USERHOME/.sshcommand as $USER (see the error above); if it is a permission error, make sure $USER has write and search permission on $USERHOME (the directory it points at, if it is a symlink), since .sshcommand is replaced by a new file"
 }
 
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT KEY KEY_FILE KEY_PREFIX NEW_KEY USERHOME
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PREFIX NEW_KEY USERHOME
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
   fi
 
-  getent passwd "$USER" >/dev/null || false
-  USERHOME=$(sh -c "echo ~$USER")
+  USERHOME="$(fn-user-home "$USER")" || exit 1
+  FORCED_COMMAND="$(fn-forced-command "$USERHOME")" || exit 1
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   NEW_KEY=$(fn-run-as-user "$USER" grep "NAME=\\\\\"$NAME"\\\\\" "$USERHOME/.ssh/authorized_keys" </dev/null || true)
@@ -295,7 +360,7 @@ sshcommand-acl-add() {
   fi
 
   ALLOWED_KEYS="${SSHCOMMAND_ALLOWED_KEYS:="no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding"}"
-  KEY_PREFIX="command=\"FINGERPRINT=$FINGERPRINT NAME=\\\"$NAME\\\" \`cat $USERHOME/.sshcommand\` \$SSH_ORIGINAL_COMMAND\",$ALLOWED_KEYS"
+  KEY_PREFIX="command=\"FINGERPRINT=$FINGERPRINT NAME=\\\"$NAME\\\" $FORCED_COMMAND \$SSH_ORIGINAL_COMMAND\",$ALLOWED_KEYS"
   fn-run-as-user "$USER" touch "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   echo "$KEY_PREFIX $KEY" | fn-run-as-user "$USER" tee -a "$USERHOME/.ssh/authorized_keys" >/dev/null || log-fail "$ERROR_MESSAGE"
@@ -311,8 +376,7 @@ sshcommand-acl-remove() {
     log-fail "Usage: sshcommand acl-remove" "$(fn-args "sshcommand-acl-remove")"
   fi
 
-  getent passwd "$USER" >/dev/null || false
-  USERHOME=$(sh -c "echo ~$USER")
+  USERHOME="$(fn-user-home "$USER")" || exit 1
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   fn-run-as-user "$USER" sed --in-place "/ NAME=\\\\\"$NAME\\\\\" /d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
@@ -328,8 +392,7 @@ sshcommand-acl-remove-by-fingerprint() {
     log-fail "Usage: sshcommand acl-remove-by-fingerprint" "$(fn-args "sshcommand-acl-remove-by-fingerprint")"
   fi
 
-  getent passwd "$USER" >/dev/null || false
-  USERHOME=$(sh -c "echo ~$USER")
+  USERHOME="$(fn-user-home "$USER")" || exit 1
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   # shellcheck disable=SC1117
@@ -343,8 +406,7 @@ sshcommand-list() {
   [[ -z "$USER" ]] && log-fail "Usage: sshcommand list" "$(fn-args "sshcommand-list")"
   SSHCOMMAND_IGNORE_LIST_WARNINGS="${SSHCOMMAND_IGNORE_LIST_WARNINGS:-false}"
 
-  getent passwd "$USER" >/dev/null || log-fail "\"$USER\" is not a user on this system"
-  userhome=$(sh -c "echo ~$USER")
+  userhome="$(fn-user-home "$USER")" || exit 1
   if [[ ! -e "$userhome/.ssh/authorized_keys" ]]; then
     log-warn "authorized_keys not found for $USER"
     if [[ "$SSHCOMMAND_IGNORE_LIST_WARNINGS" == "false" ]]; then
