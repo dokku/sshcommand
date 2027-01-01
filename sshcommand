@@ -200,19 +200,25 @@ fn-run-detached() (
   exit "${PIPESTATUS[0]}"
 )
 
-fn-verify-file() {
-  declare desc="Test that public key is valid"
-  declare file="$1"
+fn-verify-file() (
+  declare desc="Test that public key is valid, reading the file or, for -, stdin"
+  declare file="$1" label="${2:-$1}"
   local has_errors=false
 
   local key line=0
   local TMP_KEY_FILE
   TMP_KEY_FILE=$(mktemp "/tmp/dokku-${DOKKU_PID}-${FUNCNAME[0]}.XXXXXX")
+  # the function runs in a subshell, so the trap never replaces a trap of the caller, and without a signal trap a signal ends the loop before the file is removed
   # shellcheck disable=SC2064
-  trap "rm -rf '$TMP_KEY_FILE' >/dev/null" RETURN INT TERM EXIT
+  trap "rm -f '$TMP_KEY_FILE'" EXIT
 
-  SSHCOMMAND_IGNORE_LIST_WARNINGS="${SSHCOMMAND_IGNORE_LIST_WARNINGS:-false}"
-  while read -r key; do
+  local l_ignore="${SSHCOMMAND_IGNORE_LIST_WARNINGS:-false}"
+  # a file that cannot be opened is an error, never a file without damaged lines
+  if [ "$file" != - ]; then
+    exec <"$file" || return 1
+  fi
+  # a last line without a final newline is checked too
+  while read -r key || [[ -n "$key" ]]; do
     line=$((line + 1))
     [[ -z "$key" ]] && continue
     [[ "$key" =~ ^#.*$ ]] && continue
@@ -220,23 +226,50 @@ fn-verify-file() {
     echo "$key" >"$TMP_KEY_FILE"
     if ! ssh-keygen -lf "$TMP_KEY_FILE" &>/dev/null; then
       has_errors=true
-      if [[ "$SSHCOMMAND_IGNORE_LIST_WARNINGS" == "false" ]]; then
-        log-warn "${file} line $line failed ssh-keygen check."
+      if [[ "$l_ignore" == "false" ]]; then
+        log-warn "${label} line $line failed ssh-keygen check."
       else
-        log-warn "${file} line $line failed ssh-keygen check, ignoring."
+        log-warn "${label} line $line failed ssh-keygen check, ignoring."
       fi
     fi
-  done <"${file}"
+  done
 
   if [[ "$has_errors" == "true" ]]; then
     return 1
   fi
-}
+)
 
 fn-authorized-keys-error() {
   declare desc="Prints the error shown when authorized_keys cannot be updated as the user"
   declare l_user="$1" l_userhome="$2"
   echo "Unable to update $l_userhome/.ssh/authorized_keys as $l_user (see the error above); if it is a permission error, make sure the home directory of $l_user (the directory it points at, if it is a symlink), its .ssh directory and .ssh/authorized_keys are owned and writable by $l_user"
+}
+
+fn-authorized-keys-read() {
+  declare desc="Reads the user's authorized_keys as the user and prints m when the user sees no file there, e when it is empty, or f, a newline and its content; fails when it is not a readable regular file or cannot be read completely"
+  declare l_user="$1" l_userhome="$2"
+
+  # run as the user, so root never follows a link the user planted, and the first line answers explicitly, so a failed user switch is never read as a missing file
+  # shellcheck disable=SC2016
+  fn-run-as-user "$l_user" /bin/sh -c '
+    file="$1"
+    if [ ! -e "$file" ]; then
+      echo m
+      exit 0
+    fi
+    # as before, anything of size 0 is empty, such as a link to /dev/null
+    if [ ! -s "$file" ]; then
+      echo e
+      exit 0
+    fi
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+      printf "%s is not a readable regular file\n" "$file" >&2
+      exit 1
+    fi
+    echo f
+    # cat reports read errors in its status, so a file that cannot be read completely is never listed
+    exec cat -- "$file"
+  ' sh "$l_userhome/.ssh/authorized_keys" </dev/null
 }
 
 fn-authorized-keys-match() {
@@ -279,14 +312,12 @@ fn-authorized-keys-match() {
     fi
   ' sh "$l_userhome/.ssh/authorized_keys" "$l_mode" "$@" </dev/null)" || return 1
 
-  case "$l_result" in
-    dup | none)
-      printf '%s\n' "$l_result"
-      ;;
-    *)
-      return 1
-      ;;
-  esac
+  # nocasematch makes case ignore case, so the answer is compared with [ = ]
+  if [ "$l_result" = dup ] || [ "$l_result" = none ]; then
+    printf '%s\n' "$l_result"
+    return 0
+  fi
+  return 1
 }
 
 fn-escape-bre() {
@@ -914,20 +945,51 @@ sshcommand-acl-remove-by-fingerprint() {
 sshcommand-list() {
   declare desc="Lists SSH keys by user, an optional name and a optional output format (JSON)"
   declare userhome USER="$1" NAME="$2" OUTPUT_TYPE="${3:-$2}"
-  local l_count=0 l_file l_fingerprint l_form l_json="" l_lines=() l_name l_number l_options l_parsed l_rest l_script l_space
+  local l_count=0 l_dir l_error l_file l_fingerprint l_form l_json="" l_lines=() l_max_bytes=16777216 l_name l_number l_options l_parsed l_rest l_script l_size l_space l_state l_statuses=""
+  local l_cut_out l_file_in l_file_out l_parse_in l_size_in l_state_out l_verified l_verify_in
   [[ -z "$USER" ]] && log-fail "Usage: sshcommand list" "$(fn-args "sshcommand-list")"
   SSHCOMMAND_IGNORE_LIST_WARNINGS="${SSHCOMMAND_IGNORE_LIST_WARNINGS:-false}"
 
   userhome="$(fn-user-home "$USER")" || exit 1
-  if [[ ! -e "$userhome/.ssh/authorized_keys" ]]; then
+  l_file="$userhome/.ssh/authorized_keys"
+  l_error="Unable to read $l_file as $USER (see the error above); make sure it is a regular file that $USER can read"
+
+  # the file is read once, as the user, into a directory only root can read, and the check and the listing below both use that copy
+  l_dir="$(mktemp -d "/tmp/sshcommand-list.XXXXXX")" || log-fail "Unable to create a temporary directory to read $l_file"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$l_dir'" EXIT
+  # every file in the directory is opened here, by this shell, and the commands it starts below only get these descriptors,
+  # so a command still running after a signal ended this shell and ran the trap never opens a path the user could have put back in /tmp
+  # the read descriptors are separate opens, each with its own offset, of files the write descriptors fill before they are read
+  # shellcheck disable=SC2094
+  exec {l_state_out}>"$l_dir/state" {l_file_out}>"$l_dir/file" {l_cut_out}>"$l_dir/cut" \
+    {l_size_in}<"$l_dir/file" {l_file_in}<"$l_dir/file" {l_verify_in}<"$l_dir/cut" {l_parse_in}<"$l_dir/cut" \
+    || log-fail "Unable to create a temporary file to read $l_file"
+  # root keeps at most one byte more than the limit after the first line, so the user cannot make root fill /tmp
+  {
+    fn-authorized-keys-read "$USER" "$userhome" | head -c "$((l_max_bytes + 3))" | {
+      IFS= read -r l_state && printf '%s\n' "$l_state" >&"$l_state_out" && cat >&"$l_file_out"
+    }
+    l_statuses="${PIPESTATUS[*]}"
+  } || true
+  exec {l_state_out}>&- {l_file_out}>&-
+  l_state=""
+  IFS= read -r l_state <"$l_dir/state" || l_state=""
+  if [[ "$l_statuses" != "0 0 0" ]]; then
+    if [ "$l_state" = f ] && l_size="$(wc -c <&"$l_size_in")" && [[ "$l_size" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] && [[ "$l_size" -gt "$l_max_bytes" ]]; then
+      log-fail "Unable to list the keys of $USER: $l_file is larger than 16 MiB ($l_max_bytes bytes), the most list reads"
+    fi
+    log-fail "$l_error"
+  fi
+
+  # nocasematch makes [[ == ]] and case ignore case, so the answer is compared with [ = ]
+  if [ "$l_state" = m ]; then
     log-warn "authorized_keys not found for $USER"
     if [[ "$SSHCOMMAND_IGNORE_LIST_WARNINGS" == "false" ]]; then
       return 1
     fi
     return
-  fi
-
-  if [[ ! -s "$userhome/.ssh/authorized_keys" ]]; then
+  elif [ "$l_state" = e ]; then
     log-warn "authorized_keys is empty for $USER"
     if [[ "$SSHCOMMAND_IGNORE_LIST_WARNINGS" == "false" ]]; then
       return 1
@@ -937,17 +999,34 @@ sshcommand-list() {
       echo "[]"
     fi
     return
+  elif [ "$l_state" != f ]; then
+    log-fail "$l_error"
   fi
 
-  if ! fn-verify-file "$userhome/.ssh/authorized_keys" && [[ "$SSHCOMMAND_IGNORE_LIST_WARNINGS" == "false" ]]; then
+  l_size="$(wc -c <&"$l_size_in")" || log-fail "$l_error"
+  exec {l_size_in}<&-
+  if [[ ! "$l_size" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+    log-fail "$l_error"
+  fi
+  if [[ "$l_size" -gt "$l_max_bytes" ]]; then
+    log-fail "Unable to list the keys of $USER: $l_file is larger than 16 MiB ($l_max_bytes bytes), the most list reads"
+  fi
+
+  # each line is read up to its first NUL byte, as sshd reads it, so the check and the listing see the same lines, and sed and bash never see a NUL
+  fn-authorized-keys-nul-cut - <&"$l_file_in" >&"$l_cut_out" {l_verify_in}<&- {l_parse_in}<&- || log-fail "Unable to read $l_file"
+  exec {l_file_in}<&- {l_cut_out}>&-
+  # the check gets only its own copy, as stdin, so ssh-keygen holds no other descriptor of list
+  l_verified=true
+  fn-verify-file - "$l_file" <&"$l_verify_in" {l_verify_in}<&- {l_parse_in}<&- || l_verified=false
+  exec {l_verify_in}<&-
+  if [[ "$l_verified" == false ]] && [[ "$SSHCOMMAND_IGNORE_LIST_WARNINGS" == "false" ]]; then
     return 1
   fi
 
-  l_file="$userhome/.ssh/authorized_keys"
   l_script="$(fn-key-list-script)"
   # every byte is matched, whatever the locale
-  # each line is read up to its first NUL byte, as sshd reads it, so sed and bash never see a NUL
-  l_parsed="$(fn-authorized-keys-nul-cut "$l_file" | LC_ALL=C sed -n -e "$l_script")" || log-fail "Unable to read $l_file"
+  l_parsed="$(LC_ALL=C sed -n -e "$l_script" <&"$l_parse_in" {l_parse_in}<&-)" || log-fail "Unable to read $l_file"
+  exec {l_parse_in}<&-
 
   # each field is on its own line, as no line of the file holds a newline
   while IFS= read -r l_number && IFS= read -r l_form; do

@@ -2667,3 +2667,309 @@ append_shadow_lines() {
     [[ ! -e "$SCRATCH_DIR/calls" ]] || flunk "chpasswd was called"
   done
 }
+
+# prints the error list gives when it cannot read authorized_keys as the user
+list_read_error() {
+  echo "Unable to read /home/${TEST_USER}/.ssh/authorized_keys as ${TEST_USER} (see the error above); make sure it is a regular file that ${TEST_USER} can read"
+}
+
+# counts the temporary directories of list
+list_temp_dirs() {
+  find /tmp -maxdepth 1 -name 'sshcommand-list.*' | wc -l
+}
+
+@test "(core) sshcommand list (authorized_keys link the user cannot follow)" {
+  local link setting
+  for link in authorized_keys ssh_dir; do
+    setup_target
+    if [[ "$link" == authorized_keys ]]; then
+      link_authorized_keys_to_target
+    else
+      link_ssh_dir_to_target
+    fi
+    for setting in false true; do
+      list_with_stderr "$setting" "$TEST_USER"
+      if [[ "$setting" == false ]]; then
+        assert_failure ""
+      else
+        assert_success ""
+      fi
+      assert_equal "authorized_keys not found for ${TEST_USER}" "$(cat "$TEST_KEY_DIR/stderr")"
+    done
+    list_with_stderr true "$TEST_USER" "" json
+    assert_success ""
+    assert_target_unchanged
+    rm -rf "/home/${TEST_USER}/.ssh"
+    mkdir "/home/${TEST_USER}/.ssh"
+    chown "$TEST_USER" "/home/${TEST_USER}/.ssh"
+  done
+}
+
+@test "(core) sshcommand list (authorized_keys the user cannot read)" {
+  local setting state
+  add_named_key good key_good
+  for state in link mode; do
+    if [[ "$state" == link ]]; then
+      # a file the user can see but not read, holding a key line and a line that is not a key
+      cp "/home/${TEST_USER}/.ssh/authorized_keys" "$LINKED_FILE"
+      echo "not a key" >>"$LINKED_FILE"
+      chmod 0600 "$LINKED_FILE"
+      mv "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/authorized_keys"
+      ln -s "$LINKED_FILE" "/home/${TEST_USER}/.ssh/authorized_keys"
+    else
+      rm -f "/home/${TEST_USER}/.ssh/authorized_keys"
+      mv "$TEST_KEY_DIR/authorized_keys" "/home/${TEST_USER}/.ssh/authorized_keys"
+      chmod 0000 "/home/${TEST_USER}/.ssh/authorized_keys"
+    fi
+    for setting in false true; do
+      list_with_stderr "$setting" "$TEST_USER"
+      assert_failure ""
+      assert_equal "/home/${TEST_USER}/.ssh/authorized_keys is not a readable regular file"$'\n'"$(list_read_error)" "$(cat "$TEST_KEY_DIR/stderr")"
+    done
+    list_with_stderr true "$TEST_USER" "" json
+    assert_failure ""
+  done
+}
+
+@test "(core) sshcommand list (a read as the user that does not answer fails)" {
+  add_named_key good key_good
+  local answer
+  # an empty answer, an unknown first line, a marker in upper case and a missing file reported by a run that failed
+  for answer in ":0" "x:0" "M:0" "E:0" "F:0" "m:1"; do
+    # shellcheck disable=SC2016
+    run bash -c 'source /usr/local/bin/sshcommand && answer="$2" && fn-run-as-user() { if [ -n "${answer%%:*}" ]; then printf "%s\n" "${answer%%:*}"; fi; return "${answer#*:}"; } && sshcommand-list "$1"' _ "$TEST_USER" "$answer"
+    echo "answer $answer: status $status, output: $output"
+    assert_failure "$(list_read_error)"
+  done
+}
+
+@test "(core) sshcommand list (empty authorized_keys and a link to /dev/null)" {
+  # baseline: passes on main too
+  local state setting
+  for state in empty devnull; do
+    rm -f "/home/${TEST_USER}/.ssh/authorized_keys"
+    if [[ "$state" == empty ]]; then
+      runuser -u "$TEST_USER" -- touch "/home/${TEST_USER}/.ssh/authorized_keys"
+    else
+      ln -s /dev/null "/home/${TEST_USER}/.ssh/authorized_keys"
+    fi
+    list_with_stderr false "$TEST_USER"
+    assert_failure ""
+    assert_equal "authorized_keys is empty for ${TEST_USER}" "$(cat "$TEST_KEY_DIR/stderr")"
+    list_with_stderr true "$TEST_USER" "" json
+    assert_success "[]"
+    assert_equal "authorized_keys is empty for ${TEST_USER}" "$(cat "$TEST_KEY_DIR/stderr")"
+  done
+}
+
+@test "(core) sshcommand list (reads at most 16 MiB)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" dirs setting
+  add_named_key good key_good
+  dirs="$(list_temp_dirs)"
+  # a file of exactly the limit, padded with a line of NUL bytes, which sshd and list read as an empty line, is listed
+  truncate -s $((16777216 - 1)) "$authorized_keys"
+  echo >>"$authorized_keys"
+  list_with_stderr false "$TEST_USER"
+  assert_success "$(list_text_line "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS")"
+  assert_equal "" "$(cat "$TEST_KEY_DIR/stderr")"
+
+  truncate -s $((16777216 + 1)) "$authorized_keys"
+  for setting in false true; do
+    list_with_stderr "$setting" "$TEST_USER"
+    assert_failure ""
+    assert_equal "Unable to list the keys of ${TEST_USER}: ${authorized_keys} is larger than 16 MiB (16777216 bytes), the most list reads" "$(cat "$TEST_KEY_DIR/stderr")"
+  done
+  assert_equal "$dirs" "$(list_temp_dirs)"
+}
+
+@test "(core) sshcommand list (a damaged last line is reported without a final newline)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" good newline
+  add_named_key good key_good
+  good="$(list_text_line "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS")"
+  printf 'ssh-ed25519 AAAAdamaged x\n' >>"$authorized_keys"
+  for newline in yes no; do
+    if [[ "$newline" == no ]]; then
+      truncate -s -1 "$authorized_keys"
+    fi
+    list_with_stderr false "$TEST_USER"
+    assert_failure ""
+    assert_equal "${authorized_keys} line 2 failed ssh-keygen check." "$(cat "$TEST_KEY_DIR/stderr")"
+    list_with_stderr true "$TEST_USER"
+    assert_success "$good"
+    assert_equal "${authorized_keys} line 2 failed ssh-keygen check, ignoring." "$(cat "$TEST_KEY_DIR/stderr")"
+  done
+}
+
+@test "(core) fn-verify-file (keeps the caller's traps and removes its temp file)" {
+  add_named_key good key_good
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand
+    trap "echo caller-int" INT
+    trap "echo caller-exit" EXIT
+    before="$(trap -p INT)"
+    files="$(find /tmp -maxdepth 1 -name "dokku-*-fn-verify-file.*" | wc -l)"
+    fn-verify-file "$1"
+    echo "verified"
+    [ "$(trap -p INT)" = "$before" ] && echo "int kept"
+    [ -z "$(trap -p RETURN)" ] && echo "no return trap"
+    [ "$(find /tmp -maxdepth 1 -name "dokku-*-fn-verify-file.*" | wc -l)" = "$files" ] && echo "temp file removed"' _ "/home/${TEST_USER}/.ssh/authorized_keys"
+  echo "status: $status, output: $output"
+  assert_success "$(printf '%s\n' verified "int kept" "no return trap" "temp file removed" caller-exit)"
+}
+
+@test "(core) fn-verify-file (a signal stops the check)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  add_named_key good key_good
+  cat "$authorized_keys" "$authorized_keys" "$authorized_keys" >"$TEST_KEY_DIR/three"
+  # the stub is a function defined in this shell, so $BASHPID is the shell running the check
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand
+    files="$(find /tmp -maxdepth 1 -name "dokku-*-fn-verify-file.*" | wc -l)"
+    log="$2"
+    ssh-keygen() { echo call >>"$log"; kill -TERM "$BASHPID"; }
+    fn-verify-file "$1" 2>/dev/null || echo "status $?"
+    [ "$(find /tmp -maxdepth 1 -name "dokku-*-fn-verify-file.*" | wc -l)" = "$files" ] && echo "temp file removed"' _ "$TEST_KEY_DIR/three" "$TEST_KEY_DIR/calls"
+  echo "status: $status, output: $output, calls: $(cat "$TEST_KEY_DIR/calls")"
+  assert_line "status 143"
+  assert_line "temp file removed"
+  assert_equal call "$(cat "$TEST_KEY_DIR/calls")"
+}
+
+@test "(core) sshcommand list (authorized_keys link to a file the user can read)" {
+  # baseline: passes on main too
+  add_named_key good key_good
+  mkdir "$LINKED_DIR"
+  mv "/home/${TEST_USER}/.ssh/authorized_keys" "$LINKED_DIR/authorized_keys"
+  chown -R "$TEST_USER" "$LINKED_DIR"
+  ln -s "$LINKED_DIR/authorized_keys" "/home/${TEST_USER}/.ssh/authorized_keys"
+  list_with_stderr false "$TEST_USER"
+  assert_success "$(list_text_line "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS")"
+  assert_equal "" "$(cat "$TEST_KEY_DIR/stderr")"
+}
+
+@test "(core) sshcommand acl-add (a key file without a final newline)" {
+  # baseline: passes on main too; acl-add reads the key as root from the path or stdin the caller gives
+  create_test_key key_file
+  create_test_key key_stdin
+  printf '%s' "$(cat "${TEST_KEY_DIR}/key_file.pub")" >"$TEST_KEY_DIR/key_file.nonl"
+  run sshcommand acl-add "$TEST_USER" file "$TEST_KEY_DIR/key_file.nonl"
+  echo "status: $status, output: $output"
+  assert_success "$(sha256_of key_file)"
+  # shellcheck disable=SC2016
+  run bash -c 'printf "%s" "$(cat "$1")" | sshcommand acl-add "$2" stdin' _ "${TEST_KEY_DIR}/key_stdin.pub" "$TEST_USER"
+  echo "status: $status, output: $output"
+  assert_success "$(sha256_of key_stdin)"
+  [[ "$(authorized_keys_line key_file)" == *" $(cat "${TEST_KEY_DIR}/key_file.pub")" ]] || flunk "the line of key_file does not end with its key"
+  [[ "$(authorized_keys_line key_stdin)" == *" $(cat "${TEST_KEY_DIR}/key_stdin.pub")" ]] || flunk "the line of key_stdin does not end with its key"
+  assert_equal 2 "$(wc -l <"/home/${TEST_USER}/.ssh/authorized_keys")"
+}
+
+# succeeds while a process of the process group $1 is running, not counting zombies
+process_group_running() {
+  local fields pgrp stat state
+  for stat in /proc/[0-9]*/stat; do
+    fields="$(sed 's/.*) //' "$stat" 2>/dev/null)" || continue
+    read -r state _ pgrp _ <<<"$fields"
+    if [[ "$state" != Z ]] && [[ "$pgrp" == "$1" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+process_group_gone() {
+  ! process_group_running "$1"
+}
+
+# runs the command $@ every tenth of a second until it succeeds, and fails after ten seconds
+wait_until() {
+  local i
+  for ((i = 0; i < 100; i++)); do
+    "$@" && return 0
+    sleep 0.1
+  done
+  flunk "timed out waiting for: $*"
+}
+
+@test "(core) sshcommand list (a signal during the read leaves no path to write through)" {
+  local dir pid
+  setup_target
+  make_scratch_dir
+  # the stub stands for a process of the user that holds back the file until told to go on, after list was killed;
+  # teardown removes the scratch directory, which also lets it go on when an assertion fails first
+  # shellcheck disable=SC2016
+  setsid bash -c 'source /usr/local/bin/sshcommand
+    scratch="$1"
+    fn-run-as-user() {
+      echo "$l_dir" >"$scratch/dir"
+      while [ -d "$scratch" ] && [ ! -e "$scratch/release" ]; do sleep 0.1; done
+      printf "f\nwritten by the user\n"
+    }
+    sshcommand-list "$2"' _ "$SCRATCH_DIR" "$TEST_USER" >/dev/null 2>/dev/null 3>&- &
+  pid=$!
+  wait_until test -s "$SCRATCH_DIR/dir"
+  dir="$(cat "$SCRATCH_DIR/dir")"
+  kill -TERM "$pid"
+  wait "$pid" || true
+  [[ ! -e "$dir" ]] || flunk "the trap of list did not remove $dir"
+  # the user puts the directory back with links to files it cannot write
+  mkdir "$dir"
+  ln -s "$TARGET_DIR/config" "$dir/state"
+  ln -s "$TARGET_DIR/authorized_keys" "$dir/file"
+  ln -s "$TARGET_DIR/config" "$dir/cut"
+  touch "$SCRATCH_DIR/release"
+  wait_until process_group_gone "$pid"
+  rm -rf "$dir"
+  assert_target_unchanged
+}
+
+@test "(core) sshcommand list (a failed byte count stops list)" {
+  add_named_key good key_good
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && wc() { return 1; } && sshcommand-list "$1"' _ "$TEST_USER"
+  echo "status: $status, output: $output"
+  assert_failure "$(list_read_error)"
+}
+
+@test "(core) sshcommand list (the check reads each line up to its first NUL byte)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" newline
+  add_named_key good key_good
+  create_test_key key_nul
+  authorized_keys_line key_good >"$TEST_KEY_DIR/good_line"
+  for newline in yes no; do
+    cat "$TEST_KEY_DIR/good_line" >"$authorized_keys"
+    # a key without a comment followed by a NUL byte and more bytes: sshd stops at the NUL byte, so the bytes after it do not make the key damaged
+    printf '%s %s\000junk' "$(key_type key_nul)" "$(key_blob key_nul)" >>"$authorized_keys"
+    if [[ "$newline" == yes ]]; then
+      echo >>"$authorized_keys"
+    fi
+    list_with_stderr false "$TEST_USER"
+    assert_success "$(list_text_line "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS")"
+    assert_equal "" "$(cat "$TEST_KEY_DIR/stderr")"
+  done
+}
+
+@test "(core) fn-verify-file (checks a last line without a final newline)" {
+  add_named_key good key_good
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/keys"
+  printf 'ssh-ed25519 AAAAdamaged x' >>"$TEST_KEY_DIR/keys"
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && fn-verify-file "$1" shown-name' _ "$TEST_KEY_DIR/keys"
+  echo "status: $status, output: $output"
+  assert_failure "shown-name line 2 failed ssh-keygen check."
+}
+
+@test "(core) sshcommand acl-add (an answer of the duplicate check in another case stops acl-add)" {
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && fn-run-as-user() { echo DUP; } && sshcommand-acl-add "$1" user1 "$2"' _ "$TEST_USER" "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "status: $status, output: $output"
+  assert_failure "$(authorized_keys_error)"
+}
+
+@test "(core) fn-verify-file (a file that cannot be opened is an error)" {
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && if fn-verify-file "$1"; then echo passed; else echo failed; fi' _ "$TEST_KEY_DIR/missing"
+  echo "status: $status, output: $output"
+  # the last line, after the error of the shell, says how the check ended
+  assert_equal failed "${lines[${#lines[@]} - 1]}"
+}
