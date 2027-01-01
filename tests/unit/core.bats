@@ -1147,8 +1147,11 @@ authorized_keys_line() {
   cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
   make_scratch_dir
 
-  # the fixed-string fingerprint check (fn-run-as-user USER /bin/sh -c SCRIPT sh FILE fixed FINGERPRINT) fails once with status 1 the way a failed runuser or su does; other calls run normally
-  run bash -c "source /usr/local/bin/sshcommand && eval \"real-run-as-user() \$(declare -f fn-run-as-user | tail -n +2)\" && fn-run-as-user() { if [[ \"\$7\" == fixed ]] && [[ \"\$8\" == \"$(fingerprint_of "${TEST_KEY_DIR}/key_first.pub")\" ]] && [[ ! -e \"$SCRATCH_DIR/failed\" ]]; then touch \"$SCRATCH_DIR/failed\"; return 1; fi; real-run-as-user \"\$@\"; } && sshcommand-acl-add $TEST_USER user2 ${TEST_KEY_DIR}/key_first.pub"
+  # the fingerprint check (fn-run-as-user USER /bin/sh -c SCRIPT sh FILE regex PATTERN...) fails once with status 1 the way a failed runuser or su does; other calls run normally
+  local digest
+  digest="$(fingerprint_of "${TEST_KEY_DIR}/key_first.pub")"
+  digest="${digest#SHA256:}"
+  run bash -c "source /usr/local/bin/sshcommand && eval \"real-run-as-user() \$(declare -f fn-run-as-user | tail -n +2)\" && fn-run-as-user() { if [[ \"\$7\" == regex ]] && [[ \"\$8\" == *'FINGERPRINT=[Ss][Hh][Aa]256:$digest '* ]] && [[ ! -e \"$SCRATCH_DIR/failed\" ]]; then touch \"$SCRATCH_DIR/failed\"; return 1; fi; real-run-as-user \"\$@\"; } && sshcommand-acl-add $TEST_USER user2 ${TEST_KEY_DIR}/key_first.pub"
   echo "output: $output"
   echo "status: $status"
   assert_failure "$(authorized_keys_error)"
@@ -1442,6 +1445,117 @@ run_with_stub() {
     assert_failure "Duplicate ssh public key specified"
   done
   cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-add (the fingerprint check ignores key comments)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_sub
+  create_test_key key_other
+  create_test_key key_victim
+
+  # the steps of #306: a submitter's key whose comment holds NAME=\"ops\" and the fingerprint of the victim's key
+  printf '%s %s NAME=\\"ops\\" %s\n' "$(key_type key_sub)" "$(key_blob key_sub)" "$(sha256_of key_victim)" >"$TEST_KEY_DIR/evil.pub"
+  run sshcommand acl-add "$TEST_USER" submitter "$TEST_KEY_DIR/evil.pub"
+  echo "acl-add submitter: status $status, output: $output"
+  assert_success "$(sha256_of key_sub)"
+
+  # baseline: the name in the comment has not blocked the name since #323
+  run sshcommand acl-add "$TEST_USER" ops "${TEST_KEY_DIR}/key_other.pub"
+  echo "acl-add ops: status $status, output: $output"
+  assert_success "$(sha256_of key_other)"
+
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run sshcommand acl-add "$TEST_USER" victim "${TEST_KEY_DIR}/key_victim.pub"
+  echo "acl-add victim: status $status, output: $output"
+  assert_success "$(sha256_of key_victim)"
+  assert_appended_key "$TEST_KEY_DIR/expected_keys" victim key_victim
+}
+
+@test "(core) sshcommand acl-add (the fingerprint check reads only the command option)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_a
+  create_test_key key_b
+  create_test_key key_c
+  create_test_key key_v
+
+  # the fingerprint of V only in comments: quoted as acl-add stores it, as a whole command option in a line without options, and bare
+  {
+    printf '%s\n' "$(managed_line "$(sha256_of key_a)" a key_a "\"FINGERPRINT=$(sha256_of key_v) x")"
+    printf '%s %s command="FINGERPRINT=%s x"\n' "$(key_type key_b)" "$(key_blob key_b)" "$(sha256_of key_v)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_c)" c key_c "$(sha256_of key_v)")"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-add "$TEST_USER" v "${TEST_KEY_DIR}/key_v.pub"
+  echo "acl-add v: status $status, output: $output"
+  assert_success "$(sha256_of key_v)"
+  assert_appended_key "$TEST_KEY_DIR/expected_keys" v key_v
+}
+
+@test "(core) sshcommand acl-add (the fingerprint check finds the stored fingerprint)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  local fingerprint line
+  create_test_key key_o
+  create_test_key key_v
+  fingerprint="$(sha256_of key_v)"
+
+  # the first lines store the fingerprint of V with the key of O, so only the fingerprint check can see them:
+  # the acl-add form and options before command= (baselines), a lowercase prefix, and the keyword in another case, which sshd accepts;
+  # the last stores V under its MD5 fingerprint with the keyword in another case, so only the key check can see it
+  line="$(managed_line "$fingerprint" stored key_o)"
+  for line in \
+    "$line" \
+    "no-pty,$line" \
+    "$(managed_line "sha256:${fingerprint#SHA256:}" stored key_o)" \
+    "Command=${line#command=}" \
+    "no-pty,COMMAND=$(managed_line "$(md5_hex key_v)" stored key_v | cut -d= -f2-)"; do
+    printf '%s\n' "$line" >"$authorized_keys"
+    run sshcommand acl-add "$TEST_USER" v "${TEST_KEY_DIR}/key_v.pub"
+    echo "acl-add v beside [$line]: status $status, output: $output"
+    assert_failure "Duplicate ssh public key specified"
+    assert_equal "$line" "$(cat "$authorized_keys")"
+  done
+}
+
+@test "(core) sshcommand acl-add (the fingerprint check finds a key stored under a name with a quote)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  # baseline: acl-add accepts this name until #308, and its unquoted backslash and space end the options field where OpenSSH would not expect it
+  add_named_key 'a"\ b' key_v
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-add "$TEST_USER" other "${TEST_KEY_DIR}/key_v.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "Duplicate ssh public key specified"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-add (a fingerprint in an unknown form stops the fingerprint check)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  mkdir -p "$LINKED_DIR"
+  printf '#!/bin/sh\necho "256 SHA512:unknown comment (ED25519)"\n' >"$LINKED_DIR/ssh-keygen"
+  chmod 0755 "$LINKED_DIR/ssh-keygen"
+
+  PATH="$LINKED_DIR:$PATH" run sshcommand acl-add "$TEST_USER" k "${TEST_KEY_DIR}/key_k.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "Unable to check for a duplicate key: ssh-keygen printed the fingerprint SHA512:unknown in an unknown form"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  # with the check turned off, the fingerprint is stored as ssh-keygen printed it, as before
+  SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT=false PATH="$LINKED_DIR:$PATH" run sshcommand acl-add "$TEST_USER" k "${TEST_KEY_DIR}/key_k.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "SHA512:unknown"
+  local prefix_lines last_line
+  prefix_lines="$(wc -l <"$TEST_KEY_DIR/expected_keys")"
+  assert_equal "$((prefix_lines + 1))" "$(wc -l <"$authorized_keys")"
+  head -n "$prefix_lines" "$authorized_keys" | cmp "$TEST_KEY_DIR/expected_keys" - || flunk "the lines before the added key changed"
+  last_line="$(tail -n 1 "$authorized_keys")"
+  [[ "$last_line" == 'command="FINGERPRINT=SHA512:unknown NAME=\"k\" '* ]] || flunk "the added line does not store the printed fingerprint: $last_line"
+  [[ "$last_line" == *" $(cat "${TEST_KEY_DIR}/key_k.pub")" ]] || flunk "the added line does not end with the public key of k: $last_line"
 }
 
 @test "(core) sshcommand acl-add (failed user switch in the key check stops acl-add)" {
