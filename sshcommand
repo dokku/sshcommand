@@ -69,7 +69,9 @@ fn-adduser() {
   case $l_platform in
     alpine)
       adduser -D -g "" -s /bin/bash "$l_user"
-      passwd -u "$l_user"
+      # busybox adduser -D leaves the account locked with !, which sshd without PAM refuses; * never matches a password but allows key logins
+      fn-set-password-never-matches "$l_user" \
+        || log-fail "Unable to set the password of $l_user to * with chpasswd -e (see the error above); $l_user stays locked, so sshd without PAM refuses its keys, and running create again does not retry this step. As root, run: echo '$l_user:*' | chpasswd -e; then run sshcommand create $l_user <COMMAND> again"
       ;;
     debian* | ubuntu)
       adduser --disabled-password --gecos "" "$l_user"
@@ -84,6 +86,39 @@ fn-adduser() {
       usermod -L -aG "$l_user" "$l_user"
       ;;
   esac
+}
+
+fn-set-password-never-matches() {
+  declare desc="Sets the encrypted password of a user to *, which no password matches"
+  declare l_user="$1"
+
+  # a colon or newline would split the chpasswd input into other fields or users
+  if [[ "$l_user" == *:* ]] || [[ "$l_user" == *$'\n'* ]]; then
+    echo "Refusing to set the password of a user name that contains a colon or a newline" >&2
+    return 1
+  fi
+  printf '%s:*\n' "$l_user" | chpasswd -e
+}
+
+fn-repair-empty-password() {
+  declare desc="On Alpine, sets the password of a user whose shadow password field is empty to *, and leaves every other field alone"
+  declare l_user="$1"
+  local l_verdict
+
+  if [[ "$(fn-print-os-id)" != "alpine" ]]; then
+    return 0
+  fi
+
+  # awk prints only a verdict, so the password field never reaches the shell or its trace; the names are compared as strings
+  # an unreadable shadow file, a missing entry or an entry without a password field changes nothing
+  l_verdict="$(user="$l_user" awk -F: '$1 "" == ENVIRON["user"] "" { if (NF >= 2 && $2 == "") print "empty"; else print "set"; exit }' /etc/shadow 2>/dev/null)" || return 0
+  if [[ "$l_verdict" != "empty" ]]; then
+    return 0
+  fi
+
+  fn-set-password-never-matches "$l_user" \
+    || log-fail "Unable to set the empty password of $l_user to * with chpasswd -e (see the error above); until then, anyone at a console can log in as $l_user with no password. As root, run: echo '$l_user:*' | chpasswd -e"
+  log-warn "Set the password of $l_user to * (a password that never matches), because its password field was empty, which let anyone at a console log in as $l_user with no password; SSH key logins are not affected"
 }
 
 fn-find-runuser() {
@@ -673,6 +708,7 @@ sshcommand-create() {
 
   if id -u "$USER" >/dev/null 2>&1; then
     log-verbose "User '$USER' already exists"
+    fn-repair-empty-password "$USER"
   else
     fn-adduser "$USER"
   fi

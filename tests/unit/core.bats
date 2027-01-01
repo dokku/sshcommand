@@ -5,12 +5,21 @@ load test_helper
 setup() {
   # teardown removes SCRATCH_DIR, so only a directory made by make_scratch_dir in this test may be in it
   SCRATCH_DIR=""
+  # append_shadow_lines sets these; teardown restores only the backup this test made
+  SHADOW_BACKUP_DIR=""
+  SHADOW_BACKUP=""
   create_user
   create_test_key "$TEST_KEY_NAME"
 }
 
 teardown() {
   local moved_home
+  if [[ -n "$SHADOW_BACKUP" ]]; then
+    cat "$SHADOW_BACKUP" >/etc/shadow
+  fi
+  if [[ -n "$SHADOW_BACKUP_DIR" ]]; then
+    rm -rf "$SHADOW_BACKUP_DIR"
+  fi
   for moved_home in "$SPACE_HOME" "$QUOTE_HOME" "$BACKSLASH_HOME"; do
     if [[ -d "$moved_home" ]]; then
       usermod -m -d "/home/${TEST_USER}" "$TEST_USER"
@@ -2478,4 +2487,183 @@ list_skip_warning() {
   add_stored_key 'a$(id)' key_fp
   : >"$TEST_KEY_DIR/expected_keys"
   remove_by_fingerprint_and_expect "$(sha256_of key_fp)"
+}
+
+# writes adduser, passwd and chpasswd stubs to $SCRATCH_DIR/bin that record their calls in $SCRATCH_DIR/calls; adduser creates the user with useradd (password field !, as busybox adduser -D), passwd only records, and chpasswd runs the real one, fails when $SCRATCH_DIR/chpasswd-fails exists, or only records when $SCRATCH_DIR/chpasswd-records-only exists
+make_user_tool_stubs() {
+  make_scratch_dir
+  mkdir "$SCRATCH_DIR/bin"
+  cat >"$SCRATCH_DIR/bin/adduser" <<EOF
+#!/usr/bin/env bash
+echo "adduser \$*" >>"$SCRATCH_DIR/calls"
+exec useradd -m -s /bin/bash "\${!#}"
+EOF
+  cat >"$SCRATCH_DIR/bin/passwd" <<EOF
+#!/usr/bin/env bash
+echo "passwd \$*" >>"$SCRATCH_DIR/calls"
+EOF
+  cat >"$SCRATCH_DIR/bin/chpasswd" <<EOF
+#!/usr/bin/env bash
+input="\$(cat)"
+echo "chpasswd \$*" >>"$SCRATCH_DIR/calls"
+printf '%s\n' "\$input" >>"$SCRATCH_DIR/calls"
+if [[ -e "$SCRATCH_DIR/chpasswd-fails" ]]; then
+  echo "chpasswd: stub failure" >&2
+  exit 1
+fi
+if [[ -e "$SCRATCH_DIR/chpasswd-records-only" ]]; then
+  exit 0
+fi
+printf '%s\n' "\$input" | /usr/sbin/chpasswd "\$@"
+EOF
+  chmod +x "$SCRATCH_DIR/bin/adduser" "$SCRATCH_DIR/bin/passwd" "$SCRATCH_DIR/bin/chpasswd"
+}
+
+# runs sshcommand create for the test user with the stubs of make_user_tool_stubs and the os-release fixture $1
+create_with_user_tool_stubs() {
+  run env PATH="$SCRATCH_DIR/bin:$PATH" SSHCOMMAND_OSRELEASE="$BATS_TEST_DIRNAME/fixtures/os/$1" sshcommand create "$TEST_USER" ls
+  echo "status: $status, output: $output"
+  echo "calls: $(cat "$SCRATCH_DIR/calls" 2>/dev/null)"
+}
+
+# prints record: followed by the password field of the test user, or nothing when it has no shadow record
+shadow_field() {
+  getent shadow "$TEST_USER" | cut -d: -f2 | sed 's/^/record:/'
+}
+
+# runs the sshcommand function and arguments $1... on alpine with the stubs of make_user_tool_stubs
+run_alpine_function() {
+  # shellcheck disable=SC2016
+  run env PATH="$SCRATCH_DIR/bin:$PATH" SSHCOMMAND_OSRELEASE="$BATS_TEST_DIRNAME/fixtures/os/alpine-32-os-release" bash -c 'source /usr/local/bin/sshcommand && "$@"' _ "$@"
+  echo "status: $status, output: $output"
+  echo "calls: $(cat "$SCRATCH_DIR/calls" 2>/dev/null)"
+}
+
+# backs up /etc/shadow to a new root-owned private directory for teardown and appends the lines $1...; the backup is marked ready only after the copy succeeds
+append_shadow_lines() {
+  SHADOW_BACKUP_DIR="$(mktemp -d /tmp/sshcommand-shadow.XXXXXX)"
+  cp -p /etc/shadow "$SHADOW_BACKUP_DIR/shadow"
+  SHADOW_BACKUP="$SHADOW_BACKUP_DIR/shadow"
+  printf '%s\n' "$@" >>/etc/shadow
+}
+
+@test "(core) sshcommand create (alpine command user gets a password that never matches)" {
+  make_user_tool_stubs
+  userdel --remove "$TEST_USER"
+
+  create_with_user_tool_stubs alpine-32-os-release
+  assert_success
+  assert_equal "adduser -D -g  -s /bin/bash ${TEST_USER}"$'\n'"chpasswd -e"$'\n'"${TEST_USER}:*" "$(cat "$SCRATCH_DIR/calls")"
+  assert_equal "record:*" "$(shadow_field)"
+}
+
+@test "(core) sshcommand create (alpine user stays locked when chpasswd fails)" {
+  make_user_tool_stubs
+  userdel --remove "$TEST_USER"
+  touch "$SCRATCH_DIR/chpasswd-fails"
+
+  create_with_user_tool_stubs alpine-32-os-release
+  assert_failure
+  assert_equal "Unable to set the password of ${TEST_USER} to * with chpasswd -e (see the error above); ${TEST_USER} stays locked, so sshd without PAM refuses its keys, and running create again does not retry this step. As root, run: echo '${TEST_USER}:*' | chpasswd -e; then run sshcommand create ${TEST_USER} <COMMAND> again" "${lines[${#lines[@]} - 1]}"
+  assert_equal "record:!" "$(shadow_field)"
+  [[ ! -e "/home/${TEST_USER}/.sshcommand" ]] || flunk ".sshcommand was written"
+}
+
+@test "(core) sshcommand create (repairs an empty password of an existing alpine user)" {
+  make_user_tool_stubs
+  usermod -p '' "$TEST_USER"
+  assert_equal "record:" "$(shadow_field)"
+
+  create_with_user_tool_stubs alpine-32-os-release
+  assert_success "Set the password of ${TEST_USER} to * (a password that never matches), because its password field was empty, which let anyone at a console log in as ${TEST_USER} with no password; SSH key logins are not affected"
+  assert_equal "chpasswd -e"$'\n'"${TEST_USER}:*" "$(cat "$SCRATCH_DIR/calls")"
+  assert_equal "record:*" "$(shadow_field)"
+}
+
+@test "(core) sshcommand create (failed repair of an empty alpine password stops create)" {
+  make_user_tool_stubs
+  usermod -p '' "$TEST_USER"
+  touch "$SCRATCH_DIR/chpasswd-fails"
+
+  create_with_user_tool_stubs alpine-32-os-release
+  assert_failure
+  assert_equal "Unable to set the empty password of ${TEST_USER} to * with chpasswd -e (see the error above); until then, anyone at a console can log in as ${TEST_USER} with no password. As root, run: echo '${TEST_USER}:*' | chpasswd -e" "${lines[${#lines[@]} - 1]}"
+  assert_equal "record:" "$(shadow_field)"
+}
+
+@test "(core) sshcommand create (keeps a password field that is not empty on alpine)" {
+  # baseline: passes before the change too; guards the repair against touching fields other than an empty one
+  local field
+  make_user_tool_stubs
+  # shellcheck disable=SC2016
+  for field in '!' '*' '$6$saltsalt$hashhashhash' '!$6$saltsalt$hashhashhash'; do
+    usermod -p "$field" "$TEST_USER"
+    create_with_user_tool_stubs alpine-32-os-release
+    assert_success ""
+    assert_equal "record:$field" "$(shadow_field)"
+    [[ ! -e "$SCRATCH_DIR/calls" ]] || flunk "user tools were called for the field $field"
+  done
+}
+
+@test "(core) sshcommand create (keeps an empty password field outside alpine)" {
+  # baseline: passes before the change too; guards the repair against running on other platforms
+  make_user_tool_stubs
+  usermod -p '' "$TEST_USER"
+
+  create_with_user_tool_stubs debian-jessie-os-release
+  assert_success ""
+  assert_equal "record:" "$(shadow_field)"
+  [[ ! -e "$SCRATCH_DIR/calls" ]] || flunk "user tools were called"
+}
+
+@test "(core) sshcommand create (trace output never shows the password hash)" {
+  make_user_tool_stubs
+  # shellcheck disable=SC2016
+  usermod -p '$6$tracesalt$tracehashvalue' "$TEST_USER"
+
+  run env PATH="$SCRATCH_DIR/bin:$PATH" SSHCOMMAND_TRACE=1 SSHCOMMAND_OSRELEASE="$BATS_TEST_DIRNAME/fixtures/os/alpine-32-os-release" sshcommand create "$TEST_USER" ls
+  echo "status: $status"
+  assert_success
+  [[ "$output" == *fn-repair-empty-password* ]] || flunk "the repair check did not run"
+  [[ "$output" != *tracehashvalue* ]] || flunk "the trace shows the password hash"
+  # shellcheck disable=SC2016
+  assert_equal 'record:$6$tracesalt$tracehashvalue' "$(shadow_field)"
+}
+
+@test "(core) fn-repair-empty-password (compares number-like names as strings)" {
+  make_user_tool_stubs
+  touch "$SCRATCH_DIR/chpasswd-records-only"
+  # shellcheck disable=SC2016
+  append_shadow_lines '1:' '2:$6$saltsalt$hashhashhash' '2.0:'
+
+  # 1.0 has no record, so the empty field of 1 is not its own
+  run_alpine_function fn-repair-empty-password 1.0
+  assert_success ""
+  [[ ! -e "$SCRATCH_DIR/calls" ]] || flunk "chpasswd was called for 1.0"
+
+  # 2.0 has an empty field, and the hash of 2 is not its own
+  run_alpine_function fn-repair-empty-password 2.0
+  assert_success
+  assert_equal "chpasswd -e"$'\n'"2.0:*" "$(cat "$SCRATCH_DIR/calls")"
+}
+
+@test "(core) fn-repair-empty-password (an entry without a password field is not empty)" {
+  make_user_tool_stubs
+  touch "$SCRATCH_DIR/chpasswd-records-only"
+  append_shadow_lines 'sshcommand_nf1'
+
+  run_alpine_function fn-repair-empty-password sshcommand_nf1
+  assert_success ""
+  [[ ! -e "$SCRATCH_DIR/calls" ]] || flunk "chpasswd was called"
+}
+
+@test "(core) fn-set-password-never-matches (refuses a name with a colon or a newline)" {
+  local name
+  make_user_tool_stubs
+  touch "$SCRATCH_DIR/chpasswd-records-only"
+  for name in 'a:b' $'a\nb'; do
+    run_alpine_function fn-set-password-never-matches "$name"
+    assert_failure "Refusing to set the password of a user name that contains a colon or a newline"
+    [[ ! -e "$SCRATCH_DIR/calls" ]] || flunk "chpasswd was called"
+  done
 }
