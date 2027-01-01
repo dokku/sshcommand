@@ -8,12 +8,21 @@ setup() {
   # append_shadow_lines sets these; teardown restores only the backup this test made
   SHADOW_BACKUP_DIR=""
   SHADOW_BACKUP=""
+  # a test that starts sshcommand in the background sets these; teardown ends its processes and removes the directory
+  BACKGROUND_PID=""
+  ROOT_CWD=""
   create_user
   create_test_key "$TEST_KEY_NAME"
 }
 
 teardown() {
   local moved_home
+  if [[ -n "$BACKGROUND_PID" ]]; then
+    kill_background_processes
+  fi
+  if [[ -n "$ROOT_CWD" ]]; then
+    rm -rf "$ROOT_CWD"
+  fi
   if [[ -n "$SHADOW_BACKUP" ]]; then
     cat "$SHADOW_BACKUP" >/etc/shadow
   fi
@@ -37,6 +46,22 @@ teardown() {
   rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig" "$TTY_PROBE" "$LINKED_FILE" "$LINKED_DIR"
   if [[ -n "$SCRATCH_DIR" ]]; then
     rm -rf "$SCRATCH_DIR"
+  fi
+}
+
+# ends the process group of BACKGROUND_PID and every process of the test user, which fn-run-detached starts in a session of its own, and removes a FIFO left at authorized_keys, so delete_user finds the user idle
+kill_background_processes() {
+  local dir uid
+  kill -KILL -- "-$BACKGROUND_PID" 2>/dev/null || true
+  uid="$(id -u "$TEST_USER")" || return 0
+  for dir in /proc/[0-9]*; do
+    if [[ "$(stat -c %u "$dir" 2>/dev/null)" == "$uid" ]]; then
+      kill -KILL "${dir#/proc/}" 2>/dev/null || true
+    fi
+  done
+  wait "$BACKGROUND_PID" 2>/dev/null || true
+  if [[ -p "/home/${TEST_USER}/.ssh/authorized_keys" ]]; then
+    rm -f "/home/${TEST_USER}/.ssh/authorized_keys"
   fi
 }
 
@@ -636,6 +661,111 @@ EOF
   echo "status: $status"
   assert_success
   assert_output "ok"
+}
+
+# the PATH and locale fn-run-detached gives every command it runs as the user
+USER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+@test "(core) fn-run-as-user (starts the command with a minimal environment)" {
+  local fn marker
+  ROOT_CWD="$(mktemp -d /tmp/sshcommand-root-cwd.XXXXXX)"
+
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    # the variables are exported after the script is sourced, so SSHCOMMAND_TRACE does not trace root's shell
+    # shellcheck disable=SC2016
+    # the values are markers no system sets, so a LANG or TERM that PAM adds is not mistaken for root's
+    run bash -c 'cd "$1" && source /usr/local/bin/sshcommand && export SSHCOMMAND_TEST_SECRET=hunter2 LANG=xx_SSHCOMMAND_TEST.UTF-8 BASH_ENV=/nonexistent/bash-env SSHCOMMAND_TRACE=1 TERM=sshcommand-test-term PATH="/nonexistent/root-path:$PATH" && "$2" "$3" env' _ "$ROOT_CWD" "$fn" "$TEST_USER"
+    echo "$fn: status $status, output: $output"
+    assert_success
+    for marker in SSHCOMMAND_TEST_SECRET hunter2 xx_SSHCOMMAND_TEST BASH_ENV SSHCOMMAND_TRACE sshcommand-test-term root-path "$ROOT_CWD"; do
+      [[ "$output" != *"$marker"* ]] || flunk "$fn passed $marker from root's environment to the user"
+    done
+    # a system whose runuser, su or PAM configuration sets PATH or LC_ALL legitimately differs here; the test image and CI set neither
+    # assert_line would read a NAME=value line as an arithmetic assignment, so the lines are matched here
+    [[ $'\n'"$output"$'\n' == *$'\n'"PATH=$USER_PATH"$'\n'* ]] || flunk "$fn did not give the user the fixed PATH"
+    [[ $'\n'"$output"$'\n' == *$'\n'"LC_ALL=C"$'\n'* ]] || flunk "$fn did not give the user LC_ALL=C"
+  done
+}
+
+@test "(core) fn-run-as-user (passes the exit status through)" {
+  local fn
+  bats_require_minimum_version 1.5.0
+  # baseline: passes before the environment reset too, and guards the status through env -i
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    run bash -c "source /usr/local/bin/sshcommand && $fn $TEST_USER sh -c 'exit 7'"
+    echo "$fn: status $status, output: $output"
+    assert_exit_status 7
+
+    run -127 bash -c "source /usr/local/bin/sshcommand && $fn $TEST_USER sshcommand-no-such-program"
+    echo "$fn: status $status, output: $output"
+    assert_exit_status 127
+  done
+}
+
+@test "(core) fn-run-as-user (runs the su and runuser that command -v finds)" {
+  # guard: the absolute PATH entry passes before the change too; with su run by name, env would look it up in its own PATH and run the system su instead;
+  # a relative PATH entry must still find the stubs after fn-run-detached changes to /
+  local entry program
+  make_scratch_dir
+  mkdir "$SCRATCH_DIR/bin"
+  for program in su runuser; do
+    printf '#!/bin/sh\necho stub %s ran\n' "$program" >"$SCRATCH_DIR/bin/$program"
+    chmod 0755 "$SCRATCH_DIR/bin/$program"
+  done
+
+  for entry in "$SCRATCH_DIR/bin" bin; do
+    run env PATH="$entry:$PATH" bash -c "cd $SCRATCH_DIR && source /usr/local/bin/sshcommand && fn-run-as-user-su $TEST_USER id -un"
+    echo "su with PATH entry $entry: status $status, output: $output"
+    assert_success
+    assert_output "stub su ran"
+
+    run env PATH="$entry:$PATH" bash -c "cd $SCRATCH_DIR && source /usr/local/bin/sshcommand && fn-run-as-user $TEST_USER id -un"
+    echo "runuser with PATH entry $entry: status $status, output: $output"
+    assert_success
+    assert_output "stub runuser ran"
+  done
+}
+
+# sets USER_GREP_PID to a process of the test user that runs grep
+find_user_grep() {
+  local dir uid
+  uid="$(id -u "$TEST_USER")"
+  for dir in /proc/[0-9]*; do
+    if [[ "$(stat -c %u "$dir" 2>/dev/null)" == "$uid" ]] && [[ "$(tr '\0' ' ' <"$dir/cmdline" 2>/dev/null)" == "grep "* ]]; then
+      USER_GREP_PID="${dir#/proc/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+@test "(core) sshcommand acl-add (the user cannot read root's environment while a check runs)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" acl_status=0 environ
+  USER_GREP_PID=""
+  make_scratch_dir
+  # the user replaces authorized_keys with a FIFO, so the duplicate name check blocks in grep until the user writes to it
+  runuser -u "$TEST_USER" -- sh -c 'rm -f "$1" && mkfifo "$1"' _ "$authorized_keys"
+
+  SSHCOMMAND_TEST_SECRET=hunter2 PATH="/nonexistent/root-path:$PATH" setsid sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" 3>&- &
+  BACKGROUND_PID=$!
+
+  # everything that can block runs before the assertions, with a time limit, and teardown ends what is left
+  wait_until find_user_grep
+  environ="$(runuser -u "$TEST_USER" -- cat "/proc/$USER_GREP_PID/environ" | tr '\0' '\n')" || true
+  # one line that matches the name check, so acl-add stops with a duplicate name after this single read
+  timeout 10 runuser -u "$TEST_USER" -- sh -c 'printf "%s\n" "$2" >"$1"' _ "$authorized_keys" 'command="FINGERPRINT=x NAME=\"user1\" ssh-ed25519 AAAA'
+  wait_until process_group_gone "$BACKGROUND_PID"
+  wait "$BACKGROUND_PID" || acl_status=$?
+  BACKGROUND_PID=""
+  rm -f "$authorized_keys"
+
+  echo "grep environment: $environ"
+  echo "acl-add status $acl_status, stderr: $(cat "$SCRATCH_DIR/stderr")"
+  assert_equal 1 "$acl_status"
+  assert_equal "Duplicate ssh key name" "$(cat "$SCRATCH_DIR/stderr")"
+  [[ "$environ" != *hunter2* ]] || flunk "the user read root's SSHCOMMAND_TEST_SECRET"
+  [[ "$environ" != *root-path* ]] || flunk "the user read root's PATH"
+  [[ $'\n'"$environ"$'\n' == *$'\n'"PATH=$USER_PATH"$'\n'* ]] || flunk "the environment of the user's grep does not hold the fixed PATH"
 }
 
 @test "(core) sshcommand acl-add (writable authorized_keys the user does not own)" {
