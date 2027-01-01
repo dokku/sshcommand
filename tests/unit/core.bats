@@ -46,7 +46,7 @@ setup_target() {
   mkdir -p "$TARGET_DIR"
   chmod 0700 "$TARGET_DIR"
   cat >"$TARGET_DIR/authorized_keys" <<'EOF'
-command="FINGERPRINT=SHA256:targetfingerprint NAME=\"target-gone\" `cat /dev/null` $SSH_ORIGINAL_COMMAND",no-pty ssh-ed25519 AAAAtargetdummy target
+command="FINGERPRINT=SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA NAME=\"target-gone\" `cat /dev/null` $SSH_ORIGINAL_COMMAND",no-pty ssh-ed25519 AAAAtargetdummy target
 target second line
 EOF
   echo "target config" >"$TARGET_DIR/config"
@@ -398,7 +398,7 @@ check_custom_allowed_keys() {
   setup_target
   link_authorized_keys_to_target
 
-  run bash -c "sshcommand acl-remove-by-fingerprint $TEST_USER SHA256:targetfingerprint"
+  run bash -c "sshcommand acl-remove-by-fingerprint $TEST_USER SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   echo "output: $output"
   echo "status: $status"
   assert_failure
@@ -411,7 +411,7 @@ check_custom_allowed_keys() {
   setup_target
   link_ssh_dir_to_target
 
-  run bash -c "sshcommand acl-remove-by-fingerprint $TEST_USER SHA256:targetfingerprint"
+  run bash -c "sshcommand acl-remove-by-fingerprint $TEST_USER SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   echo "output: $output"
   echo "status: $status"
   assert_failure
@@ -1337,4 +1337,547 @@ assert_appended_key() {
   echo "output: $output"
   echo "status: $status"
   assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_other.pub")"
+}
+
+# prints the MD5 fingerprint of the test key $1 without its MD5: prefix, as versions using ssh-keygen before OpenSSH 6.8 stored it
+md5_hex() {
+  local fingerprint
+  fingerprint="$(ssh-keygen -l -E md5 -f "${TEST_KEY_DIR}/$1.pub" | awk '{print $2}')"
+  echo "${fingerprint#MD5:}"
+}
+
+# prints the SHA256 fingerprint of the test key $1
+sha256_of() {
+  fingerprint_of "${TEST_KEY_DIR}/$1.pub"
+}
+
+# prints the base64 key of the test key $1
+key_blob() {
+  awk '{print $2}' "${TEST_KEY_DIR}/$1.pub"
+}
+
+# prints the key type of the test key $1
+key_type() {
+  awk '{print $1}' "${TEST_KEY_DIR}/$1.pub"
+}
+
+# prints, without a newline, an authorized_keys line in the form acl-add writes, storing the fingerprint $1 and the name $2 for the test key $3, with the comment $4 instead of the key file's
+managed_line() {
+  local fingerprint="$1" name="$2" key="$3" comment="${4-}" type blob
+  read -r type blob _ <"${TEST_KEY_DIR}/$key.pub"
+  # shellcheck disable=SC2016
+  printf 'command="FINGERPRINT=%s NAME=\\"%s\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",%s %s %s' "$fingerprint" "$name" "$TEST_USER" "$DEFAULT_ALLOWED_KEYS" "$type" "$blob"
+  if [[ -n "$comment" ]]; then
+    printf ' %s' "$comment"
+  fi
+}
+
+# creates the test key $1 from new keys until its base64 key contains a slash, the sed delimiter
+create_test_key_with_slash() {
+  local try
+  mkdir -p "$TEST_KEY_DIR"
+  for try in $(seq 1 64); do
+    ssh-keygen -N '' -q -f "$TEST_KEY_DIR/$1.try"
+    mv -f "$TEST_KEY_DIR/$1.try" "$TEST_KEY_DIR/$1"
+    mv -f "$TEST_KEY_DIR/$1.try.pub" "$TEST_KEY_DIR/$1.pub"
+    if [[ "$(key_blob "$1")" == */* ]]; then
+      return 0
+    fi
+  done
+  flunk "no key with a slash after $try tries"
+}
+
+# runs acl-remove-by-fingerprint with the value $1 and checks that authorized_keys then equals $TEST_KEY_DIR/expected_keys
+remove_by_fingerprint_and_expect() {
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$1"
+  echo "acl-remove-by-fingerprint $1: status $status, output: $output"
+  assert_success ""
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "after removing $1, authorized_keys is not as expected"
+}
+
+# runs the sshcommand function and arguments $2... with the functions of /usr/local/bin/sshcommand, where real-run-as-user and real-fingerprint-scan are the originals and $1 is bash code run first, usually replacing one of them
+run_with_stub() {
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && eval "real-run-as-user() $(declare -f fn-run-as-user | tail -n +2)" && if declare -f fn-authorized-keys-fingerprint-scan >/dev/null; then eval "real-fingerprint-scan() $(declare -f fn-authorized-keys-fingerprint-scan | tail -n +2)"; fi && eval "$1" && shift && "$@"' _ "$1" "${@:2}"
+  echo "status: $status, output: $output"
+}
+
+@test "(core) sshcommand acl-add (refuses a key stored with an MD5 fingerprint)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  printf '%s\n' "$(managed_line "$(md5_hex key_k)" old-name key_k)" >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-add "$TEST_USER" new-name "${TEST_KEY_DIR}/key_k.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "Duplicate ssh public key specified"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-add (the key check reads only the key field)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_a
+  create_test_key key_b
+  create_test_key key_k
+  create_test_key key_t
+
+  # baseline: the key of B only in the comment of another key's line and in a line without options is no duplicate
+  {
+    printf '%s\n' "$(managed_line "$(sha256_of key_a)" a key_a "note $(key_blob key_b) end")"
+    printf '%s %s plain\n' "$(key_type key_b)" "$(key_blob key_b)"
+  } >"$authorized_keys"
+  run sshcommand acl-add "$TEST_USER" b "${TEST_KEY_DIR}/key_b.pub"
+  echo "acl-add b: status $status, output: $output"
+  assert_success "$(sha256_of key_b)"
+
+  # a line of K with an MD5 fingerprint and a comment of several words, and one with a name ending in a backslash, are duplicates
+  printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k 'deploy key for ci')" >>"$authorized_keys"
+  printf '%s\n' "$(managed_line "$(md5_hex key_t)" 'trail\' key_t)" >>"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  local key
+  for key in key_k key_t; do
+    run sshcommand acl-add "$TEST_USER" "other-$key" "${TEST_KEY_DIR}/$key.pub"
+    echo "acl-add $key: status $status, output: $output"
+    assert_failure "Duplicate ssh public key specified"
+  done
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-add (failed user switch in the key check stops acl-add)" {
+  create_test_key key_k
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  make_scratch_dir
+
+  # the key check (fn-run-as-user USER /bin/sh -c SCRIPT sh FILE regex PATTERN...) fails once with status 1 the way a failed runuser or su does
+  run_with_stub "fn-run-as-user() { if [[ \"\$7\" == regex ]] && [[ \"\$8\" == *\"$(key_blob key_k)[[:space:]]\" ]] && [[ ! -e \"$SCRATCH_DIR/failed\" ]]; then touch \"$SCRATCH_DIR/failed\"; return 1; fi; real-run-as-user \"\$@\"; }" \
+    sshcommand-acl-add "$TEST_USER" k "${TEST_KEY_DIR}/key_k.pub"
+  assert_failure "$(authorized_keys_error)"
+  [[ -e "$SCRATCH_DIR/failed" ]] || flunk "the key check was not the call that failed"
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (MD5 line by SHA256, MD5: and bare hex)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  create_test_key key_o
+  printf '%s\n' "$(managed_line "$(sha256_of key_o)" o key_o)" >"$TEST_KEY_DIR/expected_keys"
+
+  local value
+  for value in "$(sha256_of key_k)" "MD5:$(md5_hex key_k)" "$(md5_hex key_k)"; do
+    {
+      printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k)"
+      cat "$TEST_KEY_DIR/expected_keys"
+    } >"$authorized_keys"
+    remove_by_fingerprint_and_expect "$value"
+  done
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (removes every line of a re-added key)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  create_test_key key_o
+  printf '%s\n' "$(managed_line "$(sha256_of key_o)" o key_o)" >"$TEST_KEY_DIR/expected_keys"
+
+  local value
+  for value in "$(sha256_of key_k)" "$(md5_hex key_k)"; do
+    {
+      printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k)"
+      cat "$TEST_KEY_DIR/expected_keys"
+    } >"$authorized_keys"
+    run bash -c "SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT=false SSHCOMMAND_CHECK_DUPLICATE_NAME=false sshcommand acl-add $TEST_USER k ${TEST_KEY_DIR}/key_k.pub"
+    echo "acl-add: status $status, output: $output"
+    assert_success
+    tail -n 1 "$authorized_keys" >"$TEST_KEY_DIR/line_k"
+    cat "$TEST_KEY_DIR/line_k" >>"$authorized_keys"
+    assert_equal 4 "$(wc -l <"$authorized_keys")"
+    remove_by_fingerprint_and_expect "$value"
+  done
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (input_variants by stored and computed fingerprints)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" fixture=tests/unit/fixtures/authorized_keys/input_variants
+  local md5_line_sha256 sha256_line_md5
+  cp "$fixture" "$authorized_keys"
+  md5_line_sha256="$(sed -n 1p "$fixture" | ssh-keygen -l -f - | awk '{print $2}')"
+  sha256_line_md5="$(sed -n 2p "$fixture" | ssh-keygen -l -E md5 -f - | awk '{print $2}')"
+
+  sed -n 2,3p "$fixture" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$md5_line_sha256"
+  sed -n 3p "$fixture" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$sha256_line_md5"
+  : >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect 9f:7d:fd:8e:48:86:c5:ed:41:82:f7:df:3c:2c:18:9e
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (stored fingerprints outside the key check match literally)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" stored_x stored_y damaged='AAAAC3NzaC1lZDI1NTE5AAAAIXXX'
+  create_test_key key_k
+  create_test_key key_o
+  create_test_key key_x
+  create_test_key key_y
+  stored_x="$(sha256_of key_x)"
+  stored_y="$(sha256_of key_y)"
+
+  # baseline: main matches these lines by their stored text too
+  # lines 1 and 2 hold the same key, which ssh-keygen cannot read, and store different fingerprints; line 3 has a key field that is not base64; line 4 holds the fingerprint outside a command option
+  # shellcheck disable=SC2016
+  {
+    printf 'command="FINGERPRINT=%s NAME=\\"x\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 %s x\n' "$stored_x" "$damaged"
+    printf 'command="FINGERPRINT=%s NAME=\\"y\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 %s y\n' "$stored_y" "$damaged"
+    printf 'command="FINGERPRINT=%s NAME=\\"bang\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 AAAA!bad bang\n' "$(md5_hex key_o)"
+    printf 'environment="FINGERPRINT=%s x" %s %s hand-edited\n' "$(sha256_of key_k)" "$(key_type key_k)" "$(key_blob key_k)"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/lines"
+
+  sed -n 2,4p "$TEST_KEY_DIR/lines" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$stored_x"
+  sed -n '2p;4p' "$TEST_KEY_DIR/lines" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(md5_hex key_o)"
+  sed -n 2p "$TEST_KEY_DIR/lines" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_k)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (rejects values that are not fingerprints)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" valid b42
+  add_named_key k key_k
+  add_named_key o key_o
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  valid="$(sha256_of key_k)"
+  b42="${valid:7:42}"
+  make_scratch_dir
+
+  local value
+  for value in '.*' 'SHA256:.*' "x#d;e touch $SCRATCH_DIR/ran #" "$valid#d" "$valid"$'\nx' "$valid=" "SHA256:${b42}B" "SHA256:${b42}a" "SHA256:$b42" "SHA512:${valid:7}" 'MD5:' \
+    00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee 'MD5:zz:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff' '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:'; do
+    run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$value"
+    echo "acl-remove-by-fingerprint $value: status $status, output: $output"
+    assert_failure "Invalid fingerprint, expected SHA256: followed by 43 base64 characters, or 16 colon-separated hex pairs with or without the MD5: prefix, as printed by ssh-keygen -l or sshcommand list"
+    cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "acl-remove-by-fingerprint $value changed authorized_keys"
+    [[ -z "$(find "$SCRATCH_DIR" -mindepth 1)" ]] || flunk "acl-remove-by-fingerprint $value ran a command"
+  done
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (keeps every other line byte for byte)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" k_md5
+  create_test_key_with_slash key_k
+  create_test_key key_o
+  create_test_key key_p
+  create_test_key key_q
+  k_md5="$(md5_hex key_k)"
+  # shellcheck disable=SC2016
+  {
+    printf '# "FINGERPRINT= .*[^$/\\ & kept\n'
+    printf '%s\n' "$(cat "${TEST_KEY_DIR}/key_k.pub")"
+    printf '%s\r\n' "$(managed_line "$(sha256_of key_o)" o key_o)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_p)" p key_p 'a.b*c[d]^e$f\g/h&i')"
+  } >"$TEST_KEY_DIR/expected_keys"
+
+  # lines of K: CRLF without a comment under a name ending in a backslash, an acl-add line twice, and last, without a newline, one with PRIVATE KEY in its comment
+  cp "$TEST_KEY_DIR/expected_keys" "$authorized_keys"
+  {
+    printf '%s\r\n' "$(managed_line "$k_md5" 'trail\' key_k)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_k)" k key_k)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_k)" k key_k)"
+    printf '%s' "$(managed_line "$k_md5" k2 key_k 'PRIVATE KEY in comment')"
+  } >>"$authorized_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_k)"
+
+  # a last line without a newline that is kept stays without one
+  {
+    printf '%s\r\n' "$(managed_line "$k_md5" 'trail\' key_k)"
+    printf '%s' "$(managed_line "$(sha256_of key_q)" q key_q)"
+  } >>"$authorized_keys"
+  printf '%s' "$(managed_line "$(sha256_of key_q)" q key_q)" >>"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_k)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (the only line of a key with PRIVATE KEY in its comment)" {
+  create_test_key key_k
+  printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k 'a PRIVATE KEY comment')" >"/home/${TEST_USER}/.ssh/authorized_keys"
+  : >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_k)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (absent fingerprint fails and keeps the file)" {
+  add_named_key k key_k
+  create_test_key key_absent
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_absent)"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "No key with fingerprint $(sha256_of key_absent) is authorized for $TEST_USER"
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (prefix in any case and uppercase hex)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" sha256 md5
+  create_test_key key_k
+  create_test_key key_l
+  sha256="$(sha256_of key_k)"
+  md5="$(md5_hex key_l)"
+  {
+    printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_l)" l key_l)"
+  } >"$authorized_keys"
+  sed -n 2p "$authorized_keys" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "sha256:${sha256#SHA256:}"
+  : >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "md5:${md5^^}"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (scan failures stop before the rewrite)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  add_named_key k key_k
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  mkdir -p "$LINKED_DIR/cat" "$LINKED_DIR/ssh-keygen"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nhead -c 20 "$2"\necho "cat: read error" >&2\nexit 1\n' >"$LINKED_DIR/cat/cat"
+  printf '#!/bin/sh\necho "Segmentation fault" >&2\nexit 139\n' >"$LINKED_DIR/ssh-keygen/ssh-keygen"
+  chmod 0755 "$LINKED_DIR/cat/cat" "$LINKED_DIR/ssh-keygen/ssh-keygen"
+
+  # the scan is the call fn-run-as-user USER /bin/sh -c SCRIPT sh FILE ALGORITHM ...: its user switch fails, it ends without e, cat fails after part of the file, ssh-keygen crashes
+  local stub
+  for stub in \
+    'fn-run-as-user() { if [[ "$7" == sha256 ]]; then return 1; fi; real-run-as-user "$@"; }' \
+    'fn-run-as-user() { if [[ "$7" == sha256 ]]; then echo l; return 0; fi; real-run-as-user "$@"; }' \
+    "fn-run-as-user() { if [[ \"\$7\" == sha256 ]]; then shift; PATH=\"$LINKED_DIR/cat:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }" \
+    "fn-run-as-user() { if [[ \"\$7\" == sha256 ]]; then shift; PATH=\"$LINKED_DIR/ssh-keygen:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }"; do
+    run_with_stub "$stub" sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+    assert_failure
+    assert_line "$(authorized_keys_error)"
+    cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed with the stub $stub"
+  done
+
+  # an MD5 removal whose ssh-keygen crashes, with lines of the key in both formats, is not read as ssh-keygen refusing MD5
+  create_test_key key_m
+  {
+    printf '%s\n' "$(managed_line "$(md5_hex key_m)" m-md5 key_m)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_m)" m-sha256 key_m)"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run_with_stub "fn-run-as-user() { if [[ \"\$7\" == md5 ]]; then shift; PATH=\"$LINKED_DIR/ssh-keygen:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }" \
+    sshcommand-acl-remove-by-fingerprint "$TEST_USER" "MD5:$(md5_hex key_m)"
+  assert_failure
+  assert_line "Segmentation fault"
+  assert_line "$(authorized_keys_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed after the MD5 probe crashed"
+
+  # baseline: a directory in place of authorized_keys
+  rm -f "$authorized_keys"
+  mkdir "$authorized_keys"
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "$(authorized_keys_error)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (a key added again during the rewrite fails)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  add_named_key k key_k
+  authorized_keys_line key_k >"$TEST_KEY_DIR/line_k"
+
+  # the rewrite (fn-run-as-user USER env LC_ALL=C sed ...) is followed by another writer adding the key again
+  run_with_stub "fn-run-as-user() { real-run-as-user \"\$@\" || return; if [[ \"\$2\" == env ]] && [[ \"\$4\" == sed ]]; then cat \"$TEST_KEY_DIR/line_k\" >>\"$authorized_keys\"; fi; }" \
+    sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  assert_failure "The key with fingerprint $(sha256_of key_k) is still authorized for $TEST_USER: authorized_keys changed during the removal, run the command again"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (a comment changed between scan and rewrite)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  create_test_key key_o
+  printf '%s\n' "$(managed_line "$(sha256_of key_o)" o key_o)" >"$TEST_KEY_DIR/expected_keys"
+  {
+    printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k 'old comment')"
+    cat "$TEST_KEY_DIR/expected_keys"
+  } >"$authorized_keys"
+
+  # the file is written in place after the scan, so it keeps its owner
+  run_with_stub "fn-authorized-keys-fingerprint-scan() { real-fingerprint-scan \"\$@\" || return; local content; content=\"\$(sed 's/ old comment\$/ new comment/' \"$authorized_keys\")\"; printf '%s\n' \"\$content\" >\"$authorized_keys\"; }" \
+    sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  assert_success ""
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not as expected"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (the check after the rewrite needs a readable file)" {
+  add_named_key k key_k
+
+  # the .ssh directory becomes inaccessible to the user after the rewrite and chmod, before the check
+  run_with_stub "fn-run-as-user() { real-run-as-user \"\$@\" || return; if [[ \"\$2\" == chmod ]]; then chmod 000 \"/home/${TEST_USER}/.ssh\"; fi; }" \
+    sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  chmod 0700 "/home/${TEST_USER}/.ssh"
+  assert_failure
+  assert_line "$(authorized_keys_error)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (stored prefix and hex in another case match literally)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" damaged='AAAAC3NzaC1lZDI1NTE5AAAAIXXX' hex sha256
+  create_test_key key_m
+  create_test_key key_s
+  hex="$(md5_hex key_m)"
+  sha256="$(sha256_of key_s)"
+
+  # the keys cannot be read, so only the stored text can match: uppercase hex, an MD5: prefix in mixed case, a lowercase sha256: prefix
+  # shellcheck disable=SC2016
+  {
+    printf 'command="FINGERPRINT=%s NAME=\\"upper\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 %s upper\n' "${hex^^}" "$damaged"
+    printf 'command="FINGERPRINT=Md5:%s NAME=\\"mixed\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 %s mixed\n' "$hex" "$damaged"
+    printf 'command="FINGERPRINT=sha256:%s NAME=\\"lower\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 %s lower\n' "${sha256#SHA256:}" "$damaged"
+    printf 'command="FINGERPRINT=SHA256:%s NAME=\\"payload\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" ssh-ed25519 %s payload\n' "$(printf '%s' "${sha256#SHA256:}" | tr 'A-Za-z' 'a-zA-Z')" "$damaged"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/lines"
+
+  sed -n 3,4p "$TEST_KEY_DIR/lines" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$hex"
+  # the base64 characters of a SHA256 fingerprint keep their case, so the line with the swapped payload stays
+  sed -n 4p "$TEST_KEY_DIR/lines" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$sha256"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (options other than command are not read for the key)" {
+  # baseline: passes on the first version of this change too, and pins that the scan only reads keys of command options
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" env_line
+  create_test_key key_k
+  env_line="$(printf 'environment="FINGERPRINT=%s x" %s %s hand-edited' "$(md5_hex key_k)" "$(key_type key_k)" "$(key_blob key_k)")"
+  {
+    printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k)"
+    printf '%s\n' "$env_line"
+  } >"$authorized_keys"
+  printf '%s\n' "$env_line" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_k)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (MD5 unavailable in ssh-keygen falls back to stored fingerprints)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  create_test_key key_l
+  mkdir -p "$LINKED_DIR"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\ncase " $* " in *" md5 "*) echo "MD5 not allowed in FIPS mode" >&2; exit 255 ;; esac\nexec /usr/bin/ssh-keygen "$@"\n' >"$LINKED_DIR/ssh-keygen"
+  chmod 0755 "$LINKED_DIR/ssh-keygen"
+  {
+    printf '%s\n' "$(managed_line "$(md5_hex key_k)" k-md5 key_k)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_k)" k-sha256 key_k)"
+    printf '%s\n' "$(managed_line "$(sha256_of key_l)" l key_l)"
+  } >"$authorized_keys"
+  sed -n 2,3p "$authorized_keys" >"$TEST_KEY_DIR/expected_keys"
+
+  # the scan (fn-run-as-user USER /bin/sh -c SCRIPT sh FILE ALGORITHM ...) runs with an ssh-keygen that refuses MD5
+  local stub="fn-run-as-user() { if [[ \"\$7\" == md5 ]]; then shift; PATH=\"$LINKED_DIR:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }"
+  run_with_stub "$stub" sshcommand-acl-remove-by-fingerprint "$TEST_USER" "MD5:$(md5_hex key_k)"
+  assert_success "Unable to compute MD5 fingerprints with ssh-keygen, which may not allow MD5 on this system, so only lines that store this fingerprint are removed"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys does not hold exactly the SHA256 line of k and l"
+
+  # with no stored match, nothing is removed and the command fails
+  run_with_stub "$stub" sshcommand-acl-remove-by-fingerprint "$TEST_USER" "MD5:$(md5_hex key_l)"
+  assert_failure
+  assert_line "No key with fingerprint MD5:$(md5_hex key_l) is authorized for $TEST_USER"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (a key with a vertical tab or form feed inside stops the removal)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" blob separator
+  create_test_key key_k
+  blob="$(key_blob key_k)"
+
+  for separator in $'\v' $'\f'; do
+    # OpenSSH reads the split key as the key of K
+    {
+      printf '%s\n' "$(managed_line "$(sha256_of key_k)" k key_k)"
+      printf 'command="FINGERPRINT=%s NAME=\\"split\\" x" %s %s%s%s split\n' "$(md5_hex key_k)" "$(key_type key_k)" "${blob:0:20}" "$separator" "${blob:20}"
+    } >"$authorized_keys"
+    cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+    run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+    echo "output: $output"
+    echo "status: $status"
+    assert_failure
+    assert_line "/home/${TEST_USER}/.ssh/authorized_keys holds a key with a vertical tab, form feed or carriage return inside it, which OpenSSH may read as a valid key; edit that line by hand"
+    assert_line "$(authorized_keys_error)"
+    cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+  done
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (a scan stream cut after a stored match fails)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  mkdir -p "$LINKED_DIR/sed"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nhead -n 2 | /bin/sed "$@"\n' >"$LINKED_DIR/sed/sed"
+  chmod 0755 "$LINKED_DIR/sed/sed"
+  # the first line stores the fingerprint outside a command option, the second is the end record earlier versions of this change used, the third is the MD5 line of the same key
+  {
+    printf 'environment="FINGERPRINT=%s x" %s %s hand-edited\n' "$(sha256_of key_k)" "$(key_type key_k)" "$(key_blob key_k)"
+    printf '#sshcommand-scan-end\n'
+    printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k)"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/lines"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  # the scan (fn-run-as-user USER /bin/sh -c SCRIPT sh FILE ALGORITHM ...) runs with a sed that only gets the first two lines of its input
+  run_with_stub "fn-run-as-user() { if [[ \"\$7\" == sha256 ]]; then shift; PATH=\"$LINKED_DIR/sed:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }" \
+    sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  assert_failure
+  assert_line "The scan of /home/${TEST_USER}/.ssh/authorized_keys stopped before the end of the file"
+  assert_line "$(authorized_keys_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  # a file that already holds this run's end record fails
+  {
+    cat "$TEST_KEY_DIR/lines"
+    printf '#sshcommand-scan-end-00112233445566778899aabbccddeeff\n'
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run_with_stub 'od() { echo " 00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff"; }' \
+    sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  assert_failure
+  assert_line "/home/${TEST_USER}/.ssh/authorized_keys already holds the end record of the scan"
+  assert_line "$(authorized_keys_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  # the whole stream removes both lines of the key and keeps the comment
+  cp "$TEST_KEY_DIR/lines" "$authorized_keys"
+  sed -n 2p "$TEST_KEY_DIR/lines" >"$TEST_KEY_DIR/expected_keys"
+  remove_by_fingerprint_and_expect "$(sha256_of key_k)"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (MD5 unavailable still stops at a key with a vertical tab, form feed or carriage return inside)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" blob separator
+  create_test_key key_k
+  create_test_key key_s
+  blob="$(key_blob key_s)"
+  mkdir -p "$LINKED_DIR"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\ncase " $* " in *" md5 "*) echo "MD5 not allowed in FIPS mode" >&2; exit 255 ;; esac\nexec /usr/bin/ssh-keygen "$@"\n' >"$LINKED_DIR/ssh-keygen"
+  chmod 0755 "$LINKED_DIR/ssh-keygen"
+
+  for separator in $'\v' $'\f' $'\r'; do
+    {
+      printf '%s\n' "$(managed_line "$(md5_hex key_k)" k key_k)"
+      printf 'command="FINGERPRINT=%s NAME=\\"split\\" x" %s %s%s%s split\n' "$(md5_hex key_s)" "$(key_type key_s)" "${blob:0:20}" "$separator" "${blob:20}"
+    } >"$authorized_keys"
+    cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+    run_with_stub "fn-run-as-user() { if [[ \"\$7\" == md5 ]]; then shift; PATH=\"$LINKED_DIR:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }" \
+      sshcommand-acl-remove-by-fingerprint "$TEST_USER" "MD5:$(md5_hex key_k)"
+    assert_failure
+    assert_line "/home/${TEST_USER}/.ssh/authorized_keys holds a key with a vertical tab, form feed or carriage return inside it, which OpenSSH may read as a valid key; edit that line by hand"
+    assert_line "$(authorized_keys_error)"
+    cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+  done
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (a key only in a line without a FINGERPRINT= command is not found by its key)" {
+  # baseline: passes on earlier versions of this change too, and pins that the scan never reads the key of a line without a FINGERPRINT= command
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_k
+  printf 'environment="FINGERPRINT=%s x" %s %s hand-edited\n' "$(md5_hex key_k)" "$(key_type key_k)" "$(key_blob key_k)" >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure "No key with fingerprint $(sha256_of key_k) is authorized for $TEST_USER"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
 }
