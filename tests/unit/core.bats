@@ -1995,3 +1995,351 @@ run_with_stub() {
   assert_failure "No key with fingerprint $(sha256_of key_k) is authorized for $TEST_USER"
   cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
 }
+
+# creates the test key $1 and replaces the comment of its public key with $2
+create_test_key_with_comment() {
+  local type blob
+  create_test_key "$1"
+  read -r type blob _ <"${TEST_KEY_DIR}/$1.pub"
+  printf '%s %s %s\n' "$type" "$blob" "$2" >"${TEST_KEY_DIR}/$1.pub"
+}
+
+# prints the text output line of list for the fingerprint $1, the name $2 and the options $3
+list_text_line() {
+  printf '%s NAME="%s" SSHCOMMAND_ALLOWED_KEYS="%s"\n' "$1" "$2" "$3"
+}
+
+# prints the compact JSON array of list entries given as groups of four arguments: fingerprint, name, options and public key
+list_json() {
+  jq -cn '[$ARGS.positional as $a | range(0; $a | length; 4) as $i | { "fingerprint": $a[$i], "name": $a[$i + 1], "SSHCOMMAND_ALLOWED_KEYS": $a[$i + 2], "public-key": $a[$i + 3] }]' --args "$@"
+}
+
+# runs list with the arguments $2... and SSHCOMMAND_IGNORE_LIST_WARNINGS=$1, keeping its stderr in $TEST_KEY_DIR/stderr
+list_with_stderr() {
+  # shellcheck disable=SC2016
+  run bash -c 'SSHCOMMAND_IGNORE_LIST_WARNINGS="$1" && export SSHCOMMAND_IGNORE_LIST_WARNINGS && shift && sshcommand list "$@" 2>"$0"' "$TEST_KEY_DIR/stderr" "$1" "${@:2}"
+  echo "list ${*:2} with SSHCOMMAND_IGNORE_LIST_WARNINGS=$1: status $status, output: $output, stderr: $(cat "$TEST_KEY_DIR/stderr")"
+}
+
+# prints the warning list gives for the line $1 it cannot read
+list_skip_warning() {
+  echo "/home/${TEST_USER}/.ssh/authorized_keys line $1 holds a FINGERPRINT= command that list cannot read, skipping it; remove its key with acl-remove-by-fingerprint or edit the line by hand"
+}
+
+@test "(core) sshcommand list (key comments do not change the listed fields)" {
+  add_named_key alice key_alice
+  local alice_fp
+  alice_fp="$(sha256_of key_alice)"
+  create_test_key_with_comment key_mallory "x\", \"name\": \"alice\", \"fingerprint\": \"$alice_fp"
+  create_test_key_with_comment key_bob 'x",restrict,no-pty '
+  create_test_key_with_comment key_carol 'a"b'
+  create_test_key_with_comment key_dave "c:\\\\dir\\\\\" command=\"FINGERPRINT=$alice_fp NAME=\\\"alice\\\" \`cat /x\` \$SSH_ORIGINAL_COMMAND\",restrict x\\"
+  local name
+  for name in mallory bob carol dave; do
+    run sshcommand acl-add "$TEST_USER" "$name" "${TEST_KEY_DIR}/key_$name.pub"
+    echo "acl-add $name: status $status, output: $output"
+    assert_success "$(sha256_of "key_$name")"
+  done
+
+  run sshcommand list "$TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(
+    list_text_line "$alice_fp" alice "$DEFAULT_ALLOWED_KEYS"
+    for name in mallory bob carol dave; do
+      list_text_line "$(sha256_of "key_$name")" "$name" "$DEFAULT_ALLOWED_KEYS"
+    done
+  )"
+
+  local entries=("$alice_fp" alice "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_alice.pub")")
+  for name in mallory bob carol dave; do
+    entries+=("$(sha256_of "key_$name")" "$name" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_$name.pub")")
+  done
+  assert_equal "$(list_json "${entries[@]}")" "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+  assert_equal "$(list_json "${entries[@]:0:4}")" "$(sshcommand list "$TEST_USER" alice json)"
+  assert_equal "$(list_json "${entries[@]:4:4}")" "$(sshcommand list "$TEST_USER" mallory json)"
+  # the filter dokku's ssh-keys:list applies to the unfiltered JSON
+  assert_equal "$(list_json "${entries[@]:4:4}")" "$(sshcommand list "$TEST_USER" "" json | jq -cM --arg name mallory '[.[] | select(.name == $name)]')"
+  assert_equal "$(list_json "${entries[@]:16:4}")" "$(sshcommand list "$TEST_USER" dave json)"
+}
+
+@test "(core) sshcommand list (options with quoted commas and spaces)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" options='from="10.0.0.1,10.0.0.2",environment="X=y z",no-pty'
+  create_test_key key_opts
+  create_test_key key_empty
+  create_test_key key_nocomma
+  create_test_key key_tab
+  run bash -c "SSHCOMMAND_ALLOWED_KEYS='$options' sshcommand acl-add $TEST_USER opts ${TEST_KEY_DIR}/key_opts.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  # shellcheck disable=SC2016
+  {
+    printf 'command="FINGERPRINT=%s NAME=\\"empty\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND", %s\n' "$(sha256_of key_empty)" "$TEST_USER" "$(cat "${TEST_KEY_DIR}/key_empty.pub")"
+    printf 'command="FINGERPRINT=%s NAME=\\"nocomma\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND" %s\n' "$(sha256_of key_nocomma)" "$TEST_USER" "$(cat "${TEST_KEY_DIR}/key_nocomma.pub")"
+    printf 'command="FINGERPRINT=%s NAME=\\"tab\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",no-pty\t%s\n' "$(sha256_of key_tab)" "$TEST_USER" "$(cat "${TEST_KEY_DIR}/key_tab.pub")"
+  } >>"$authorized_keys"
+
+  run sshcommand list "$TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(
+    list_text_line "$(sha256_of key_opts)" opts "$options"
+    list_text_line "$(sha256_of key_empty)" empty ""
+    list_text_line "$(sha256_of key_nocomma)" nocomma ""
+    list_text_line "$(sha256_of key_tab)" tab no-pty
+  )"
+
+  assert_equal \
+    "$(list_json \
+      "$(sha256_of key_opts)" opts "$options" "$(cat "${TEST_KEY_DIR}/key_opts.pub")" \
+      "$(sha256_of key_empty)" empty "" "$(cat "${TEST_KEY_DIR}/key_empty.pub")" \
+      "$(sha256_of key_nocomma)" nocomma "" "$(cat "${TEST_KEY_DIR}/key_nocomma.pub")" \
+      "$(sha256_of key_tab)" tab no-pty "$(cat "${TEST_KEY_DIR}/key_tab.pub")")" \
+    "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+}
+
+@test "(core) sshcommand list (names are shown and filtered exactly)" {
+  local names=('back\slash' 'q\"uote' 'ends\' dep deploy Deploy 'de*' '[d]eploy' 'a\" b') name index=0 entries=()
+  for name in "${names[@]}"; do
+    index=$((index + 1))
+    add_named_key "$name" "key_$index"
+    entries+=("$(sha256_of "key_$index")" "$name" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_$index.pub")")
+  done
+
+  assert_equal "$(list_json "${entries[@]}")" "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+  index=0
+  for name in "${names[@]}"; do
+    run sshcommand list "$TEST_USER" "$name"
+    echo "list $name: status $status, output: $output"
+    assert_success "$(list_text_line "${entries[index * 4]}" "$name" "$DEFAULT_ALLOWED_KEYS")"
+    assert_equal "$(list_json "${entries[@]:index*4:4}")" "$(sshcommand list "$TEST_USER" "$name" json)"
+    index=$((index + 1))
+  done
+
+  for name in 'back' 'DEPLOY' 'de' 'q\' 'a\'; do
+    run sshcommand list "$TEST_USER" "$name"
+    echo "list $name: status $status, output: $output"
+    assert_failure ""
+    assert_equal "[]" "$(sshcommand list "$TEST_USER" "$name" json)"
+  done
+}
+
+@test "(core) sshcommand list (unquoted names end where acl-remove ends them)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key_with_comment key_legacy 'x `y",z'
+  legacy_template_line deploy "${TEST_KEY_DIR}/key_legacy.pub" >"$TEST_KEY_DIR/line_legacy"
+  save_legacy_line space 'deploy blue'
+  # shellcheck disable=SC2016
+  save_legacy_line cat 'deploy `cat /a/.sshcommand` y'
+  saved_lines legacy space cat >"$authorized_keys"
+
+  run sshcommand list "$TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  # shellcheck disable=SC2016
+  assert_success "$(
+    list_text_line "$(sha256_of key_legacy)" deploy "$DEFAULT_ALLOWED_KEYS"
+    list_text_line "$(sha256_of key_space)" 'deploy blue' "$DEFAULT_ALLOWED_KEYS"
+    list_text_line "$(sha256_of key_cat)" 'deploy `cat /a/.sshcommand` y' "$DEFAULT_ALLOWED_KEYS"
+  )"
+  # shellcheck disable=SC2016
+  assert_equal \
+    "$(list_json \
+      "$(sha256_of key_legacy)" deploy "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_legacy.pub")" \
+      "$(sha256_of key_space)" 'deploy blue' "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_space.pub")" \
+      "$(sha256_of key_cat)" 'deploy `cat /a/.sshcommand` y' "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_cat.pub")")" \
+    "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+
+  # every shown name removes exactly its own line
+  # shellcheck disable=SC2016
+  remove_and_expect 'deploy `cat /a/.sshcommand` y' legacy space
+  remove_and_expect 'deploy blue' legacy
+  remove_and_expect deploy
+}
+
+@test "(core) sshcommand list (lines it cannot read are skipped with a warning)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" good
+  add_named_key good key_good
+  good="$(list_text_line "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS")"
+  create_test_key key_nocommand
+  save_legacy_line options deploy no-pty
+  save_legacy_line tab deploy
+  sed -i "s/$DEFAULT_ALLOWED_KEYS /$DEFAULT_ALLOWED_KEYS\t/" "$TEST_KEY_DIR/line_tab"
+  save_legacy_line quote '\"x'
+  save_legacy_line extra deploy
+  # shellcheck disable=SC2016
+  sed -i 's/ \$SSH_ORIGINAL_COMMAND"/ $SSH_ORIGINAL_COMMAND extra"/' "$TEST_KEY_DIR/line_extra"
+  # a backtick in the home directory of the forced command, which the legacy pattern of acl-remove does not match
+  save_legacy_line home deploy
+  # shellcheck disable=SC2016
+  sed -i 's|`cat /home/|`cat a` b/home/|' "$TEST_KEY_DIR/line_home"
+  {
+    printf 'command="FINGERPRINT=%s NAME=\\"x\\" foo",no-pty %s\n' "$(sha256_of key_nocommand)" "$(cat "${TEST_KEY_DIR}/key_nocommand.pub")"
+    saved_lines options tab quote extra home
+  } >>"$authorized_keys"
+
+  local warnings
+  warnings="$(for line in 2 3 4 5 6 7; do list_skip_warning "$line"; done)"
+  list_with_stderr false "$TEST_USER"
+  assert_success "$good"
+  assert_equal "$warnings" "$(cat "$TEST_KEY_DIR/stderr")"
+  list_with_stderr false "$TEST_USER" "" json
+  assert_success "$(list_json "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_good.pub")" | jq -r 'map("{ \"fingerprint\": \(.fingerprint | tojson), \"name\": \(.name | tojson), \"SSHCOMMAND_ALLOWED_KEYS\": \(.SSHCOMMAND_ALLOWED_KEYS | tojson), \"public-key\": \(.["public-key"] | tojson) }") | "[" + join(",") + "]"')"
+  assert_equal "$warnings" "$(cat "$TEST_KEY_DIR/stderr")"
+  list_with_stderr false "$TEST_USER" deploy
+  assert_failure ""
+
+  # a last line without a key fails the ssh-keygen check as before, and is skipped when that check is ignored, with or without a final newline
+  # shellcheck disable=SC2016
+  printf 'command="FINGERPRINT=%s NAME=\\"gone\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",no-pty \n' "$(sha256_of key_nocommand)" "$TEST_USER" >>"$authorized_keys"
+  list_with_stderr false "$TEST_USER"
+  assert_failure ""
+  assert_equal "/home/${TEST_USER}/.ssh/authorized_keys line 8 failed ssh-keygen check." "$(cat "$TEST_KEY_DIR/stderr")"
+  local newline
+  for newline in yes no; do
+    if [[ "$newline" == no ]]; then
+      truncate -s -1 "$authorized_keys"
+    fi
+    list_with_stderr true "$TEST_USER"
+    assert_success "$good"
+    assert_equal "$(list_skip_warning 8)" "$(tail -n 1 "$TEST_KEY_DIR/stderr")"
+    list_with_stderr true "$TEST_USER" good json
+    assert_success "$(list_json "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_good.pub")")"
+    assert_equal "$(list_skip_warning 8)" "$(tail -n 1 "$TEST_KEY_DIR/stderr")"
+  done
+
+  # sshd reads a line up to its first NUL byte, so a NUL inside the command value makes a line unreadable while a NUL in the comment only cuts the comment;
+  # a carriage return alone after the options of a CRLF line is not a key
+  create_test_key key_crlf
+  create_test_key key_nulcomment
+  authorized_keys_line key_good >"$TEST_KEY_DIR/good_line"
+  # shellcheck disable=SC2016
+  {
+    cat "$TEST_KEY_DIR/good_line"
+    printf 'command="FINGERPRINT=%s NAME=\\"nul\000name\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",%s %s\n' "$(sha256_of key_nocommand)" "$TEST_USER" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_nocommand.pub")"
+    printf 'command="FINGERPRINT=%s NAME=\\"crlf\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",no-pty \r\n' "$(sha256_of key_nocommand)" "$TEST_USER"
+    printf 'command="FINGERPRINT=%s NAME=\\"crlftab\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",no-pty \t\r\n' "$(sha256_of key_nocommand)" "$TEST_USER"
+    # a key after a line with several NUL bytes, so a piece taken for the wrong line shows
+    printf 'command="FINGERPRINT=%s NAME=\\"nulcomment\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",no-pty %s cut\000after\000\n' "$(sha256_of key_nulcomment)" "$TEST_USER" "$(cat "${TEST_KEY_DIR}/key_nulcomment.pub")"
+    printf 'command="FINGERPRINT=%s NAME=\\"crlfkey\\" `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",no-pty %s\r\n' "$(sha256_of key_crlf)" "$TEST_USER" "$(cat "${TEST_KEY_DIR}/key_crlf.pub")"
+  } >"$authorized_keys"
+  warnings="$(for line in 2 3 4; do list_skip_warning "$line"; done)"
+  list_with_stderr true "$TEST_USER"
+  assert_success "$(
+    echo "$good"
+    list_text_line "$(sha256_of key_nulcomment)" nulcomment no-pty
+    list_text_line "$(sha256_of key_crlf)" crlfkey no-pty
+  )"
+  assert_equal "$warnings" "$(tail -n 3 "$TEST_KEY_DIR/stderr")"
+  list_with_stderr true "$TEST_USER" "" json
+  assert_success
+  assert_equal \
+    "$(list_json \
+      "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_good.pub")" \
+      "$(sha256_of key_nulcomment)" nulcomment no-pty "$(cat "${TEST_KEY_DIR}/key_nulcomment.pub") cut" \
+      "$(sha256_of key_crlf)" crlfkey no-pty "$(cat "${TEST_KEY_DIR}/key_crlf.pub")"$'\r')" \
+    "$(jq -cM . <<<"$output")"
+  assert_equal "$warnings" "$(tail -n 3 "$TEST_KEY_DIR/stderr")"
+}
+
+@test "(core) sshcommand list (names with invalid UTF-8 are listed)" {
+  local bad=$'bad\xffbyte' replacement=$'bad\xef\xbf\xbdbyte'
+  add_named_key "$bad" key_bad
+  add_named_key "$replacement" key_replacement
+  add_named_key plain key_plain
+
+  run sshcommand list "$TEST_USER"
+  echo "status: $status"
+  assert_success
+  list_text_line "$(sha256_of key_bad)" "$bad" "$DEFAULT_ALLOWED_KEYS" >"$TEST_KEY_DIR/expected"
+  list_text_line "$(sha256_of key_replacement)" "$replacement" "$DEFAULT_ALLOWED_KEYS" >>"$TEST_KEY_DIR/expected"
+  list_text_line "$(sha256_of key_plain)" plain "$DEFAULT_ALLOWED_KEYS" >>"$TEST_KEY_DIR/expected"
+  sshcommand list "$TEST_USER" >"$TEST_KEY_DIR/actual"
+  cmp "$TEST_KEY_DIR/expected" "$TEST_KEY_DIR/actual" || flunk "the text output does not hold the stored names byte for byte"
+  # in a UTF-8 locale too
+  LC_ALL=C.UTF-8 sshcommand list "$TEST_USER" >"$TEST_KEY_DIR/actual"
+  cmp "$TEST_KEY_DIR/expected" "$TEST_KEY_DIR/actual" || flunk "the text output in a UTF-8 locale does not hold the stored names byte for byte"
+
+  # the text filter compares the stored bytes
+  sshcommand list "$TEST_USER" "$bad" >"$TEST_KEY_DIR/actual"
+  sed -n 1p "$TEST_KEY_DIR/expected" | cmp - "$TEST_KEY_DIR/actual" || flunk "the text filter on the invalid name is not exact"
+  sshcommand list "$TEST_USER" "$replacement" >"$TEST_KEY_DIR/actual"
+  sed -n 2p "$TEST_KEY_DIR/expected" | cmp - "$TEST_KEY_DIR/actual" || flunk "the text filter on the U+FFFD name is not exact"
+
+  # JSON shows invalid bytes as U+FFFD, and its filter compares the stored bytes too
+  assert_equal \
+    "$(list_json \
+      "$(sha256_of key_bad)" "$replacement" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_bad.pub")" \
+      "$(sha256_of key_replacement)" "$replacement" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_replacement.pub")" \
+      "$(sha256_of key_plain)" plain "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_plain.pub")")" \
+    "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+  assert_equal "$(sha256_of key_bad)" "$(sshcommand list "$TEST_USER" "$bad" json | jq -r '.[].fingerprint')"
+  assert_equal "$(sha256_of key_replacement)" "$(sshcommand list "$TEST_USER" "$replacement" json | jq -r '.[].fingerprint')"
+  assert_equal "$(sha256_of key_plain)" "$(sshcommand list "$TEST_USER" plain json | jq -r '.[].fingerprint')"
+}
+
+@test "(core) sshcommand list (ordinary lines are printed as before)" {
+  # baseline: passes on main too, and pins the bytes of both output formats for lines acl-add writes
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  add_named_key one key_one
+  add_named_key two key_two
+  head -n 1 tests/unit/fixtures/authorized_keys/input_variants >>"$authorized_keys"
+  sed -n 3p tests/unit/fixtures/authorized_keys/input_variants >>"$authorized_keys"
+
+  run sshcommand list "$TEST_USER"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(
+    list_text_line "$(sha256_of key_one)" one "$DEFAULT_ALLOWED_KEYS"
+    list_text_line "$(sha256_of key_two)" two "$DEFAULT_ALLOWED_KEYS"
+    sed -n '1p;3p' tests/unit/fixtures/authorized_keys/sshcommand_list_expected_output
+  )"
+
+  local name expected="["
+  for name in one two; do
+    expected+="{ \"fingerprint\": \"$(sha256_of "key_$name")\", \"name\": \"$name\", \"SSHCOMMAND_ALLOWED_KEYS\": \"$DEFAULT_ALLOWED_KEYS\", \"public-key\": \"$(cat "${TEST_KEY_DIR}/key_$name.pub")\" },"
+  done
+  expected+="$(jq -r '"{ \"fingerprint\": \"\(.[0].fingerprint)\", \"name\": \"\(.[0].name)\", \"SSHCOMMAND_ALLOWED_KEYS\": \"\(.[0].SSHCOMMAND_ALLOWED_KEYS)\", \"public-key\": \"\(.[0]["public-key"])\" },{ \"fingerprint\": \"\(.[2].fingerprint)\", \"name\": \"\(.[2].name)\", \"SSHCOMMAND_ALLOWED_KEYS\": \"\(.[2].SSHCOMMAND_ALLOWED_KEYS)\", \"public-key\": \"\(.[2]["public-key"])\" }]"' tests/unit/fixtures/authorized_keys/sshcommand_list_expected_json_output)"
+  assert_equal "$expected" "$(sshcommand list "$TEST_USER" "" json)"
+  assert_equal "[{\"fingerprint\":\"$(sha256_of key_two)\",\"name\":\"two\",\"SSHCOMMAND_ALLOWED_KEYS\":\"$DEFAULT_ALLOWED_KEYS\",\"public-key\":\"$(cat "${TEST_KEY_DIR}/key_two.pub")\"}]" "$(sshcommand list "$TEST_USER" two json)"
+}
+
+@test "(core) sshcommand list (control bytes other than NUL are kept)" {
+  local soh=$'\001' name=$'soh\001name'
+  create_test_key_with_comment key_comment "a${soh}b"
+  run sshcommand acl-add "$TEST_USER" comment "${TEST_KEY_DIR}/key_comment.pub"
+  echo "acl-add comment: status $status, output: $output"
+  assert_success "$(sha256_of key_comment)"
+  add_named_key "$name" key_name
+  add_named_key plain key_plain
+
+  list_with_stderr false "$TEST_USER"
+  assert_success
+  assert_equal "" "$(cat "$TEST_KEY_DIR/stderr")"
+  {
+    list_text_line "$(sha256_of key_comment)" comment "$DEFAULT_ALLOWED_KEYS"
+    list_text_line "$(sha256_of key_name)" "$name" "$DEFAULT_ALLOWED_KEYS"
+    list_text_line "$(sha256_of key_plain)" plain "$DEFAULT_ALLOWED_KEYS"
+  } >"$TEST_KEY_DIR/expected"
+  sshcommand list "$TEST_USER" >"$TEST_KEY_DIR/actual"
+  cmp "$TEST_KEY_DIR/expected" "$TEST_KEY_DIR/actual" || flunk "the text output does not keep the 0x01 bytes"
+  sshcommand list "$TEST_USER" "$name" >"$TEST_KEY_DIR/actual"
+  sed -n 2p "$TEST_KEY_DIR/expected" | cmp - "$TEST_KEY_DIR/actual" || flunk "the text filter on a name with 0x01 is not exact"
+  run sshcommand list "$TEST_USER" comment
+  assert_success "$(sed -n 1p "$TEST_KEY_DIR/expected")"
+
+  list_with_stderr false "$TEST_USER" "" json
+  assert_success
+  assert_equal "" "$(cat "$TEST_KEY_DIR/stderr")"
+  [[ "$output" == *'"public-key": "'"$(key_type key_comment) $(key_blob key_comment)"' a\u0001b"'* ]] || flunk "the JSON output does not escape 0x01 in the comment: $output"
+  [[ "$output" == *'"name": "soh\u0001name"'* ]] || flunk "the JSON output does not escape 0x01 in the name: $output"
+  assert_equal \
+    "$(list_json \
+      "$(sha256_of key_comment)" comment "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_comment.pub")" \
+      "$(sha256_of key_name)" "$name" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_name.pub")" \
+      "$(sha256_of key_plain)" plain "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_plain.pub")")" \
+    "$(jq -cM . <<<"$output")"
+  assert_equal "$(list_json "$(sha256_of key_comment)" comment "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_comment.pub")")" "$(sshcommand list "$TEST_USER" comment json)"
+  assert_equal "$(list_json "$(sha256_of key_name)" "$name" "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_name.pub")")" "$(sshcommand list "$TEST_USER" "$name" json)"
+}
