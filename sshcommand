@@ -205,7 +205,7 @@ fn-authorized-keys-error() {
 }
 
 fn-authorized-keys-match() {
-  declare desc="Prints dup when a line of the user's authorized_keys matches one of the regexes or fixed strings, none when no line does or the file is missing, and fails on any other result; with the mode strict-regex a missing or unreadable file also fails"
+  declare desc="Prints dup when a line of the user's authorized_keys matches one of the regexes, none when no line does or the file is missing, and fails on any other result; with the mode strict-regex a missing or unreadable file also fails"
   declare l_user="$1" l_userhome="$2" l_mode="$3"
   shift 3
   local l_result
@@ -231,8 +231,6 @@ fn-authorized-keys-match() {
     elif [ ! -e "$file" ]; then
       echo none
       exit 0
-    elif [ "$mode" = fixed ]; then
-      LC_ALL=C grep -q -F "$@" "$file"
     else
       LC_ALL=C grep -q "$@" "$file"
     fi
@@ -352,8 +350,9 @@ fn-fingerprint-literal-pattern() {
 }
 
 fn-key-options-pattern() {
-  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line, an options field that holds a command option starting with FINGERPRINT= and the spaces and tabs after it"
-  local l_pattern l_quoted l_quoted_value l_unquoted l_unquoted_commas
+  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line, an options field that holds a command option whose value starts with the optional regex, by default a quote and FINGERPRINT=, and the spaces and tabs after it; the option keyword is matched in any case, as sshd reads it; the regex must start at the opening quote and end at a character that is not a backslash"
+  declare l_start="${1:-\"FINGERPRINT=}"
+  local l_prefix l_quoted l_quoted_value l_suffix l_unquoted l_unquoted_commas
 
   # as in OpenSSH, fields end at a space or tab (written % below), and a backslash only escapes a quote that follows it, so a run of backslashes before a quote escapes the quote and never ends a value;
   # every run of backslashes is followed by a character other than a backslash, so a quote after the runs below is never escaped
@@ -363,8 +362,10 @@ fn-key-options-pattern() {
   l_unquoted='[^%",\\]*\(\\\\*[^%\\,][^%",\\]*\)*'
   # unquoted text of the options after the command option, up to the first unquoted space or tab
   l_unquoted_commas='[^%"\\]*\(\\\\*[^%\\][^%"\\]*\)*'
-  l_pattern="^[%]*\\($l_unquoted\\($l_quoted$l_unquoted\\)*,\\)*command=\"FINGERPRINT=$l_quoted_value\"$l_unquoted_commas\\($l_quoted$l_unquoted_commas\\)*[%][%]*"
-  printf '%s' "${l_pattern//%/$' \t'}"
+  l_prefix="^[%]*\\($l_unquoted\\($l_quoted$l_unquoted\\)*,\\)*[Cc][Oo][Mm][Mm][Aa][Nn][Dd]="
+  l_suffix="$l_quoted_value\"$l_unquoted_commas\\($l_quoted$l_unquoted_commas\\)*[%][%]*"
+  # only the fixed parts have % replaced, so the caller's regex is used as given
+  printf '%s' "${l_prefix//%/$' \t'}$l_start${l_suffix//%/$' \t'}"
 }
 
 fn-key-field-pattern() {
@@ -632,7 +633,7 @@ sshcommand-create() {
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_duplicate l_key l_patterns
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_duplicate l_key l_literal l_parsed l_patterns
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -670,7 +671,12 @@ sshcommand-acl-add() {
   fi
 
   if [[ "$SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT" == "true" ]]; then
-    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" fixed "$FINGERPRINT")" || log-fail "$ERROR_MESSAGE"
+    if ! l_parsed="$(fn-fingerprint-parse "$FINGERPRINT")" || ! l_literal="$(fn-fingerprint-literal-pattern "${l_parsed%%$'\n'*}" "${l_parsed#*$'\n'}")"; then
+      log-fail "Unable to check for a duplicate key: ssh-keygen printed the fingerprint $FINGERPRINT in an unknown form"
+    fi
+    # only the FINGERPRINT= value at the start of a command option is compared, never a key comment;
+    # the pattern anchored at the start of the line also finds lines whose options a name with a quote in it broke; sshd reads the option keyword in any case
+    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "$(fn-key-options-pattern "$l_literal")" "^[Cc][Oo][Mm][Mm][Aa][Nn][Dd]=$l_literal")" || log-fail "$ERROR_MESSAGE"
     if [ "$l_duplicate" = dup ]; then
       log-fail "Duplicate ssh public key specified"
     fi
