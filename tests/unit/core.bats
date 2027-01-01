@@ -3132,3 +3132,177 @@ wait_until() {
   # the last line, after the error of the shell, says how the check ended
   assert_equal failed "${lines[${#lines[@]} - 1]}"
 }
+
+# prints the error acl-add shows for an SSHCOMMAND_ALLOWED_KEYS value it refuses under the rule $1: cntrl, grammar or command
+invalid_allowed_keys_error() {
+  case "$1" in
+    cntrl) echo "Invalid SSHCOMMAND_ALLOWED_KEYS: it must not contain control characters (such as a newline, carriage return or tab)" ;;
+    grammar) echo "Invalid SSHCOMMAND_ALLOWED_KEYS: it must be authorized_keys options separated by commas, with spaces only inside double quotes, every double quote closed and no backslash at the end" ;;
+    command) echo "Invalid SSHCOMMAND_ALLOWED_KEYS: it must not contain a command option, since acl-add sets the forced command itself" ;;
+  esac
+}
+
+# prints the options acl-add wrote after the forced command in the line of the test key $1, followed by a space and its public key
+written_options() {
+  local line
+  line="$(authorized_keys_line "$1")"
+  # shellcheck disable=SC2016
+  printf '%s\n' "${line#*'$SSH_ORIGINAL_COMMAND",'}"
+}
+
+@test "(core) sshcommand acl-add (refuses SSHCOMMAND_ALLOWED_KEYS that could break the line)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" entry rule value checks locale setting settings=("" LC_ALL=C.UTF-8 LANG=C.UTF-8)
+  add_named_key user1 key_user1
+  create_test_key key_new
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  # each entry is the rule and the value: control bytes, also inside quotes; a space or tab outside quotes, an unclosed quote or a trailing backslash, which move the end of the options;
+  # a backslash hidden as the second byte of a GBK, Shift_JIS or GB18030 character (0x81) or a Big5 one (0xa4), which escapes the closing quote when bytes are compared; a command option in any case
+  # shellcheck disable=SC2016
+  local entries=(
+    cntrl$'\n'"no-pty"$'\n'"$(cat "${TEST_KEY_DIR}/key_user1.pub")"
+    cntrl$'\n'$'no-pty\r'
+    cntrl$'\n'$'a\tb'
+    cntrl$'\n'$'a\001b'
+    cntrl$'\n'$'a\177b'
+    cntrl$'\n'$'environment="A=b\tc"'
+    grammar$'\n'"no-pty $(key_blob key_user1)"
+    grammar$'\n''no-pty '
+    grammar$'\n''from="a'
+    grammar$'\n''from="a\"'
+    grammar$'\n''no-pty\'
+    grammar$'\n''environment="X='
+    grammar$'\n'$'environment="X=\x81\x5c"'
+    grammar$'\n'$'environment="X=\xa4\x5c"'
+    command$'\n''command="id"'
+    command$'\n''no-pty,COMMAND="id"'
+    command$'\n''from="a,b",Command="x"'
+    command$'\n''a\,command="x"'
+    command$'\n''environment="X=a\"",command="id"'
+    command$'\n''environment="X=a\\\"b",command="id"'
+    grammar$'\n''environment="X=a\\",command="id"'
+  )
+  # also in a multibyte locale whose characters can end in those bytes, when one is installed
+  locale="$(locale -a | grep -i -m 1 -E '\.(gbk|big5|sjis|gb18030)$' || true)"
+  if [[ -n "$locale" ]]; then
+    settings+=("LC_ALL=$locale")
+  fi
+  echo "locale settings: ${settings[*]}"
+  for setting in "${settings[@]}"; do
+    for entry in "${entries[@]}"; do
+      rule="${entry%%$'\n'*}"
+      value="${entry#*$'\n'}"
+      for checks in true false; do
+        run env -u LC_ALL ${setting:+"$setting"} SSHCOMMAND_ALLOWED_KEYS="$value" SSHCOMMAND_CHECK_DUPLICATE_NAME="$checks" SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT="$checks" sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+        echo "acl-add with SSHCOMMAND_ALLOWED_KEYS [$value] and duplicate checks $checks with the locale setting [$setting]: status $status, output: $output"
+        assert_failure "$(invalid_allowed_keys_error "$rule")"
+        cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "the refused acl-add with [$value] changed authorized_keys"
+      done
+    done
+  done
+
+  # the value is checked before the user is looked up
+  run env SSHCOMMAND_ALLOWED_KEYS='no-pty ' sshcommand acl-add no-such-user-333 new "${TEST_KEY_DIR}/key_new.pub"
+  echo "acl-add for a user that does not exist: status $status, output: $output"
+  assert_failure "$(invalid_allowed_keys_error grammar)"
+}
+
+@test "(core) sshcommand acl-add (SSHCOMMAND_ALLOWED_KEYS options are written as given)" {
+  # baseline: passes on main too, and fails when acl-add refuses more than it must
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" value setting
+  # non-ASCII bytes are compared as bytes in every locale: invalid UTF-8, and U+0085, a control character only in a UTF-8 locale
+  local values=('from="a,b",no-pty' 'restrict,permitopen="localhost:80",environment="A=b c"' 'environment="X=\"y\""' 'no-pty,' ',no-pty' 'environment="X=a\",command=literal"' 'environment="X=a\\\",command=literal"' 'environment="X=a\\\"b"' $'environment="N=jos\xc3\xa9"' $'environment="N=bad\xffbyte"' $'environment="N=\xc2\x85"')
+  create_test_key key_opts
+  for setting in "" LC_ALL=C.UTF-8 LANG=C.UTF-8; do
+    for value in "${values[@]}"; do
+      : >"$authorized_keys"
+      run env -u LC_ALL ${setting:+"$setting"} SSHCOMMAND_ALLOWED_KEYS="$value" sshcommand acl-add "$TEST_USER" opts "${TEST_KEY_DIR}/key_opts.pub"
+      echo "acl-add with SSHCOMMAND_ALLOWED_KEYS [$value] with the locale setting [$setting]: status $status, output: $output"
+      assert_success "$(sha256_of key_opts)"
+      assert_equal "$value $(cat "${TEST_KEY_DIR}/key_opts.pub")" "$(written_options key_opts)"
+    done
+  done
+
+  # an empty value means the default options
+  : >"$authorized_keys"
+  run env SSHCOMMAND_ALLOWED_KEYS= sshcommand acl-add "$TEST_USER" opts "${TEST_KEY_DIR}/key_opts.pub"
+  echo "acl-add with an empty SSHCOMMAND_ALLOWED_KEYS: status $status, output: $output"
+  assert_success
+  assert_equal "$DEFAULT_ALLOWED_KEYS $(cat "${TEST_KEY_DIR}/key_opts.pub")" "$(written_options key_opts)"
+}
+
+@test "(core) sshcommand acl-add (a line with quoted options is read the same by every parser)" {
+  # baseline: passes on main too, and fails when a parser reads the options field of a line acl-add writes differently
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" options='from="a,b",environment="A=b c",no-pty' content
+  add_named_key plain key_plain
+  cp "$authorized_keys" "$TEST_KEY_DIR/plain_keys"
+  create_test_key key_q
+  create_test_key key_other
+  run env SSHCOMMAND_ALLOWED_KEYS="$options" sshcommand acl-add "$TEST_USER" quoted "${TEST_KEY_DIR}/key_q.pub"
+  echo "acl-add: status $status, output: $output"
+  assert_success
+
+  run sshcommand list "$TEST_USER"
+  echo "list: status $status, output: $output"
+  assert_success "$(
+    list_text_line "$(sha256_of key_plain)" plain "$DEFAULT_ALLOWED_KEYS"
+    list_text_line "$(sha256_of key_q)" quoted "$options"
+  )"
+  assert_equal \
+    "$(list_json \
+      "$(sha256_of key_plain)" plain "$DEFAULT_ALLOWED_KEYS" "$(cat "${TEST_KEY_DIR}/key_plain.pub")" \
+      "$(sha256_of key_q)" quoted "$options" "$(cat "${TEST_KEY_DIR}/key_q.pub")")" \
+    "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+
+  run sshcommand acl-add "$TEST_USER" other "${TEST_KEY_DIR}/key_q.pub"
+  echo "acl-add of the same key: status $status, output: $output"
+  assert_failure "Duplicate ssh public key specified"
+  run sshcommand acl-add "$TEST_USER" quoted "${TEST_KEY_DIR}/key_other.pub"
+  echo "acl-add under the same name: status $status, output: $output"
+  assert_failure "Duplicate ssh key name"
+
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_q)"
+  echo "acl-remove-by-fingerprint: status $status, output: $output"
+  assert_success
+  cmp "$TEST_KEY_DIR/plain_keys" "$authorized_keys" || flunk "acl-remove-by-fingerprint did not remove exactly the line of key_q"
+
+  run env SSHCOMMAND_ALLOWED_KEYS="$options" sshcommand acl-add "$TEST_USER" quoted "${TEST_KEY_DIR}/key_q.pub"
+  assert_success
+  run sshcommand acl-remove "$TEST_USER" quoted
+  echo "acl-remove: status $status, output: $output"
+  assert_success
+  cmp "$TEST_KEY_DIR/plain_keys" "$authorized_keys" || flunk "acl-remove did not remove exactly the line of key_q"
+
+  # a line storing the MD5 fingerprint is only found through its key field, which the options grammar reaches past the quoted options
+  run env SSHCOMMAND_ALLOWED_KEYS="$options" sshcommand acl-add "$TEST_USER" quoted "${TEST_KEY_DIR}/key_q.pub"
+  assert_success
+  content="$(cat "$authorized_keys")"
+  printf '%s\n' "${content/"FINGERPRINT=$(sha256_of key_q) "/"FINGERPRINT=MD5:$(md5_hex key_q) "}" >"$authorized_keys"
+  grep -F "FINGERPRINT=MD5:$(md5_hex key_q) NAME=\\\"quoted\\\" " "$authorized_keys" || flunk "the line of key_q does not store its MD5 fingerprint"
+  run sshcommand acl-add "$TEST_USER" other "${TEST_KEY_DIR}/key_q.pub"
+  echo "acl-add of the same key with an MD5 line: status $status, output: $output"
+  assert_failure "Duplicate ssh public key specified"
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_q)"
+  echo "acl-remove-by-fingerprint with an MD5 line: status $status, output: $output"
+  assert_success
+  cmp "$TEST_KEY_DIR/plain_keys" "$authorized_keys" || flunk "acl-remove-by-fingerprint did not remove exactly the MD5 line of key_q"
+}
+
+@test "(core) sshcommand acl-add (backslash sequences in SSHCOMMAND_ALLOWED_KEYS are written literally with xpg_echo on)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" value='environment="A=x\ty\nz\c"'
+  # BASHOPTS in the environment turns the option on in the bash that runs sshcommand
+  run env BASHOPTS=xpg_echo bash -c 'shopt -q xpg_echo && echo "a\tb"'
+  echo "xpg_echo check: status $status, output: $output"
+  assert_success "$(printf 'a\tb')"
+
+  create_test_key_with_comment key_opts 'comment\twith\nbackslashes'
+  : >"$authorized_keys"
+  run env BASHOPTS=xpg_echo SSHCOMMAND_ALLOWED_KEYS="$value" sshcommand acl-add "$TEST_USER" opts "${TEST_KEY_DIR}/key_opts.pub"
+  echo "acl-add with xpg_echo: status $status, output: $output"
+  assert_success "$(sha256_of key_opts)"
+  assert_equal 1 "$(wc -l <"$authorized_keys")"
+  assert_equal "$value $(cat "${TEST_KEY_DIR}/key_opts.pub")" "$(written_options key_opts)"
+
+  run env BASHOPTS=xpg_echo sshcommand list "$TEST_USER"
+  echo "list with xpg_echo: status $status, output: $output"
+  assert_success "$(list_text_line "$(sha256_of key_opts)" opts "$value")"
+}

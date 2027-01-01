@@ -223,7 +223,7 @@ fn-verify-file() (
     [[ -z "$key" ]] && continue
     [[ "$key" =~ ^#.*$ ]] && continue
 
-    echo "$key" >"$TMP_KEY_FILE"
+    printf '%s\n' "$key" >"$TMP_KEY_FILE"
     if ! ssh-keygen -lf "$TMP_KEY_FILE" &>/dev/null; then
       has_errors=true
       if [[ "$l_ignore" == "false" ]]; then
@@ -355,6 +355,54 @@ fn-name-refused() {
 
   # a newline starts a new authorized_keys line, a quote ends the command option, and the login shell expands $, backticks and backslashes inside the quoted name
   [[ "$l_name" == *[[:cntrl:]\"\\\$\`]* ]]
+}
+
+fn-allowed-keys-error() {
+  declare desc="Prints why acl-add refuses the SSHCOMMAND_ALLOWED_KEYS value, or nothing for a value it accepts: a control character, a value that is not an authorized_keys options field under the shared options grammar, or a command option"
+  declare l_value="$1"
+  # bytes are compared in the C locale, as sshd compares them, so no multibyte character can hide a quote or backslash
+  local LC_ALL=C
+  local l_char l_index l_option="" l_pattern l_quoted=false
+
+  # a newline starts a new authorized_keys line; this check also keeps the value on one line for grep below
+  if [[ "$l_value" == *[[:cntrl:]]* ]]; then
+    echo "Invalid SSHCOMMAND_ALLOWED_KEYS: it must not contain control characters (such as a newline, carriage return or tab)"
+    return 0
+  fi
+
+  # the options list and fn-key-options-pattern read after the command option, so the options field always ends at the space acl-add writes before the key
+  l_pattern="^$(fn-key-options-part unquoted-commas)\\(\"$(fn-key-options-part quoted-value)\"$(fn-key-options-part unquoted-commas)\\)*\$"
+  if ! LC_ALL=C grep -q -e "${l_pattern//%/$' \t'}" <<<"$l_value"; then
+    echo "Invalid SSHCOMMAND_ALLOWED_KEYS: it must be authorized_keys options separated by commas, with spaces only inside double quotes, every double quote closed and no backslash at the end"
+    return 0
+  fi
+
+  # the options are split at commas outside double quotes as sshd splits them, where a backslash before a quote escapes it
+  for ((l_index = 0; l_index <= ${#l_value}; l_index++)); do
+    l_char="${l_value:l_index:1}"
+    if [[ "$l_index" -eq "${#l_value}" ]] || { [ "$l_char" = , ] && [ "$l_quoted" = false ]; }; then
+      # sshd reads the option keyword in any case
+      if [[ "${l_option,,}" == command=* ]]; then
+        echo "Invalid SSHCOMMAND_ALLOWED_KEYS: it must not contain a command option, since acl-add sets the forced command itself"
+        return 0
+      fi
+      l_option=""
+      continue
+    fi
+    if [ "$l_char" = \\ ] && [ "${l_value:l_index+1:1}" = '"' ]; then
+      l_option+='\"'
+      l_index=$((l_index + 1))
+      continue
+    fi
+    if [ "$l_char" = '"' ]; then
+      if [ "$l_quoted" = false ]; then
+        l_quoted=true
+      else
+        l_quoted=false
+      fi
+    fi
+    l_option+="$l_char"
+  done
 }
 
 fn-name-pattern() {
@@ -787,7 +835,7 @@ sshcommand-create() {
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_duplicate l_key l_literal l_parsed l_patterns
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_allowed_error l_duplicate l_key l_literal l_parsed l_patterns
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -795,6 +843,13 @@ sshcommand-acl-add() {
 
   if fn-name-refused "$NAME"; then
     log-fail "Invalid key name: it must not contain control characters (such as a newline, carriage return or tab), double quotes, backslashes, dollar signs or backticks"
+  fi
+
+  # an empty value means the default options too; the value is checked before anything is read or written
+  ALLOWED_KEYS="${SSHCOMMAND_ALLOWED_KEYS:="no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding"}"
+  l_allowed_error="$(fn-allowed-keys-error "$ALLOWED_KEYS")" || log-fail "Unable to check SSHCOMMAND_ALLOWED_KEYS"
+  if [[ -n "$l_allowed_error" ]]; then
+    log-fail "$l_allowed_error"
   fi
 
   USERHOME="$(fn-user-home "$USER")" || exit 1
@@ -822,7 +877,7 @@ sshcommand-acl-add() {
   count="$(wc -l <<<"$KEY")"
   [[ "$count" -eq 1 ]] || log-fail "Too many keys provided, set one per invocation of sshcommand acl-add <USER> <NAME>"
 
-  FINGERPRINT=$(ssh-keygen -lf <(echo "command=\"dummy to fail when options already exist\" $KEY") | awk '{print $2}')
+  FINGERPRINT=$(ssh-keygen -lf <(printf 'command="dummy to fail when options already exist" %s\n' "$KEY") | awk '{print $2}')
 
   if [[ ! "$FINGERPRINT" =~ :.* ]]; then
     log-fail "Invalid ssh public key"
@@ -848,12 +903,12 @@ sshcommand-acl-add() {
     fi
   fi
 
-  ALLOWED_KEYS="${SSHCOMMAND_ALLOWED_KEYS:="no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding"}"
   KEY_PREFIX="command=\"FINGERPRINT=$FINGERPRINT NAME=\\\"$NAME\\\" $FORCED_COMMAND \$SSH_ORIGINAL_COMMAND\",$ALLOWED_KEYS"
   fn-run-as-user "$USER" touch "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
-  echo "$KEY_PREFIX $KEY" | fn-run-as-user "$USER" tee -a "$USERHOME/.ssh/authorized_keys" >/dev/null || log-fail "$ERROR_MESSAGE"
-  echo "$FINGERPRINT"
+  # printf, because echo turns backslash sequences into other bytes when the caller's BASHOPTS turns on xpg_echo
+  printf '%s %s\n' "$KEY_PREFIX" "$KEY" | fn-run-as-user "$USER" tee -a "$USERHOME/.ssh/authorized_keys" >/dev/null || log-fail "$ERROR_MESSAGE"
+  printf '%s\n' "$FINGERPRINT"
 }
 
 sshcommand-acl-remove() {
