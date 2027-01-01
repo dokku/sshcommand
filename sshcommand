@@ -205,21 +205,29 @@ fn-authorized-keys-error() {
 }
 
 fn-authorized-keys-match() {
-  declare desc="Prints dup when a line of the user's authorized_keys matches the regex or fixed string, none when no line does or the file is missing, and fails on any other result"
-  declare l_user="$1" l_userhome="$2" l_mode="$3" l_pattern="$4"
+  declare desc="Prints dup when a line of the user's authorized_keys matches one of the regexes or fixed strings, none when no line does or the file is missing, and fails on any other result"
+  declare l_user="$1" l_userhome="$2" l_mode="$3"
+  shift 3
   local l_result
 
   # run as the user, the check answers explicitly, so a failed user switch is never read as no match
   # shellcheck disable=SC2016
   l_result="$(fn-run-as-user "$l_user" /bin/sh -c '
-    if [ ! -e "$1" ]; then
+    file="$1"
+    mode="$2"
+    shift 2
+    if [ ! -e "$file" ]; then
       echo none
       exit 0
     fi
-    if [ "$2" = fixed ]; then
-      LC_ALL=C grep -q -F -e "$3" "$1"
+    for pattern do
+      set -- "$@" -e "$pattern"
+      shift
+    done
+    if [ "$mode" = fixed ]; then
+      LC_ALL=C grep -q -F "$@" "$file"
     else
-      LC_ALL=C grep -q -e "$3" "$1"
+      LC_ALL=C grep -q "$@" "$file"
     fi
     status=$?
     if [ "$status" -eq 0 ]; then
@@ -229,7 +237,7 @@ fn-authorized-keys-match() {
     else
       exit "$status"
     fi
-  ' sh "$l_userhome/.ssh/authorized_keys" "$l_mode" "$l_pattern" </dev/null)" || return 1
+  ' sh "$l_userhome/.ssh/authorized_keys" "$l_mode" "$@" </dev/null)" || return 1
 
   case "$l_result" in
     dup | none)
@@ -269,13 +277,26 @@ fn-escape-bre() {
 }
 
 fn-name-pattern() {
-  declare desc="Prints the basic regular expression matching the authorized_keys lines acl-add writes for the given name, escaping the optional sed delimiter, or fails when the name contains a newline"
-  declare l_name="$1" l_delimiter="$2"
-  local l_escaped
+  declare desc="Prints the basic regular expression matching the authorized_keys lines acl-add writes for the given name, or with the form legacy the lines versions before 0.2.0 wrote with the name unquoted, escaping the optional sed delimiter; fails when the name contains a newline, or for the form legacy starts with a backslash and a quote"
+  declare l_name="$1" l_delimiter="$2" l_form="${3:-quoted}"
+  local l_escaped l_suffix
 
-  # the name ends at the first \" followed by a space, so until acl-add refuses quotes and backslashes in names (#308) a stored name containing \" and a space is also matched by the shorter name before it
   l_escaped="$(fn-escape-bre "$l_name" "$l_delimiter")" || return 1
-  printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=\\\\\"$l_escaped\\\\\" "
+  if [ "$l_form" != legacy ]; then
+    # the name ends at the first \" followed by a space, so until acl-add refuses quotes and backslashes in names (#308) a stored name containing \" and a space is also matched by the shorter name before it
+    printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=\\\\\"$l_escaped\\\\\" "
+    return 0
+  fi
+
+  # a legacy pattern for a name starting with \" would match the quoted lines of the name inside the quotes
+  if [[ "$l_name" == '\"'* ]]; then
+    return 1
+  fi
+
+  # the unquoted name is followed by the rest of the line exactly as acl-add wrote it before 0.2.0, with only the home directory varying, so a shorter name never matches a longer one
+  # shellcheck disable=SC2016
+  l_suffix="$(fn-escape-bre '/.sshcommand` $SSH_ORIGINAL_COMMAND",no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding ' "$l_delimiter")"
+  printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=$l_escaped \`cat [^\`]*$l_suffix"
 }
 
 fn-user-home() {
@@ -398,7 +419,7 @@ sshcommand-create() {
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PREFIX NAME_PATTERN USERHOME l_duplicate
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_duplicate l_patterns
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -409,7 +430,11 @@ sshcommand-acl-add() {
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   if [[ "$SSHCOMMAND_CHECK_DUPLICATE_NAME" == "true" ]] && NAME_PATTERN="$(fn-name-pattern "$NAME")"; then
-    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "$NAME_PATTERN")" || log-fail "$ERROR_MESSAGE"
+    l_patterns=("$NAME_PATTERN")
+    if LEGACY_PATTERN="$(fn-name-pattern "$NAME" "" legacy)"; then
+      l_patterns+=("$LEGACY_PATTERN")
+    fi
+    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "${l_patterns[@]}")" || log-fail "$ERROR_MESSAGE"
     if [ "$l_duplicate" = dup ]; then
       log-fail "Duplicate ssh key name"
     fi
@@ -449,7 +474,7 @@ sshcommand-acl-add() {
 sshcommand-acl-remove() {
   declare desc="Removes SSH key by name"
   declare USER="$1" NAME="$2"
-  local ERROR_MESSAGE NAME_PATTERN USERHOME
+  local ERROR_MESSAGE LEGACY_PATTERN NAME_PATTERN USERHOME l_sed_args
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-remove" "$(fn-args "sshcommand-acl-remove")"
@@ -459,9 +484,14 @@ sshcommand-acl-remove() {
 
   # a name with a newline can never be on an authorized_keys line, so there is nothing to remove
   NAME_PATTERN="$(fn-name-pattern "$NAME" /)" || return 0
+  l_sed_args=(-e "/$NAME_PATTERN/d")
+  # keys added before 0.2.0 hold the name unquoted
+  if LEGACY_PATTERN="$(fn-name-pattern "$NAME" / legacy)"; then
+    l_sed_args+=(-e "/$LEGACY_PATTERN/d")
+  fi
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
-  fn-run-as-user "$USER" env LC_ALL=C sed --in-place "/$NAME_PATTERN/d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+  fn-run-as-user "$USER" env LC_ALL=C sed --in-place "${l_sed_args[@]}" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
 }
 
