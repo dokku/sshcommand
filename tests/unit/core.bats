@@ -1195,3 +1195,146 @@ authorized_keys_line() {
   echo "status: $status"
   assert_success "$(grep -F 'NAME="without-quotes"' tests/unit/fixtures/authorized_keys/sshcommand_list_expected_output)"
 }
+
+# prints an authorized_keys line in the format acl-add wrote before 0.2.0, with the name unquoted; $3 replaces the default options
+legacy_template_line() {
+  # shellcheck disable=SC2016
+  printf 'command="FINGERPRINT=%s NAME=%s `cat /home/%s/.sshcommand` $SSH_ORIGINAL_COMMAND",%s %s\n' "$(fingerprint_of "$2")" "$1" "$TEST_USER" "${3:-$DEFAULT_ALLOWED_KEYS}" "$(cat "$2")"
+}
+
+# creates the test key key_$1 and saves a legacy line for it under the name $2 in $TEST_KEY_DIR/line_$1; $3 replaces the default options
+save_legacy_line() {
+  create_test_key "key_$1"
+  legacy_template_line "$2" "${TEST_KEY_DIR}/key_$1.pub" "$3" >"$TEST_KEY_DIR/line_$1"
+}
+
+# prints the lines saved in $TEST_KEY_DIR/line_<id> for each id, in order
+saved_lines() {
+  local id
+  for id in "$@"; do
+    cat "$TEST_KEY_DIR/line_$id"
+  done
+}
+
+# runs acl-remove for the name $1 and checks that authorized_keys then holds exactly the saved lines of the remaining ids
+remove_and_expect() {
+  local name="$1"
+  shift
+  run sshcommand acl-remove "$TEST_USER" "$name"
+  echo "acl-remove $name: status $status, output: $output"
+  assert_success ""
+  saved_lines "$@" >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "after acl-remove $name, authorized_keys does not hold exactly: $*"
+}
+
+@test "(core) sshcommand acl-remove (legacy unquoted names)" {
+  add_named_key deploy key_modern
+  add_named_key keep key_keep
+  authorized_keys_line key_modern >"$TEST_KEY_DIR/line_modern"
+  authorized_keys_line key_keep >"$TEST_KEY_DIR/line_keep"
+  save_legacy_line legacy deploy
+  save_legacy_line blue deploy-blue
+  save_legacy_line space 'deploy blue'
+  # shellcheck disable=SC2016
+  save_legacy_line ticks 'deploy `x` y'
+  # shellcheck disable=SC2016
+  save_legacy_line cat 'deploy `cat /a/.sshcommand` y'
+  save_legacy_line bracket 'user[1]'
+  save_legacy_line user1 user1
+  save_legacy_line slash a/b
+  # lines of the name deploy that are not exactly as acl-add wrote them: another option first, options reordered and one removed, an option added
+  save_legacy_line first deploy
+  sed -i 's/^/no-pty,/' "$TEST_KEY_DIR/line_first"
+  save_legacy_line reordered deploy no-user-rc,no-agent-forwarding,no-X11-forwarding
+  save_legacy_line extra deploy "$DEFAULT_ALLOWED_KEYS,no-pty"
+  saved_lines modern keep legacy blue space ticks cat bracket user1 slash first reordered extra >"/home/${TEST_USER}/.ssh/authorized_keys"
+
+  remove_and_expect deploy keep blue space ticks cat bracket user1 slash first reordered extra
+  remove_and_expect 'user[1]' keep blue space ticks cat user1 slash first reordered extra
+  remove_and_expect a/b keep blue space ticks cat user1 first reordered extra
+  remove_and_expect 'deploy blue' keep blue ticks cat user1 first reordered extra
+  # shellcheck disable=SC2016
+  remove_and_expect 'deploy `x` y' keep blue cat user1 first reordered extra
+  # shellcheck disable=SC2016
+  remove_and_expect 'deploy `cat /a/.sshcommand` y' keep blue user1 first reordered extra
+}
+
+@test "(core) sshcommand acl-remove (input_variants without-quotes line)" {
+  cp tests/unit/fixtures/authorized_keys/input_variants "/home/${TEST_USER}/.ssh/authorized_keys"
+  sed 3d tests/unit/fixtures/authorized_keys/input_variants >"$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-remove "$TEST_USER" without-quotes
+  echo "output: $output"
+  echo "status: $status"
+  assert_success ""
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys does not hold exactly the other fixture lines"
+
+  run sshcommand list "$TEST_USER" without-quotes
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure ""
+}
+
+# checks that authorized_keys holds exactly the lines of the file $1 followed by one line adding the test key $3 under the name $2
+assert_appended_key() {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" prefix_lines last_line
+  prefix_lines="$(wc -l <"$1")"
+  assert_equal "$((prefix_lines + 1))" "$(wc -l <"$authorized_keys")"
+  head -n "$prefix_lines" "$authorized_keys" | cmp "$1" - || flunk "the lines before the added key changed"
+  last_line="$(tail -n 1 "$authorized_keys")"
+  [[ "$last_line" == "command=\"FINGERPRINT=$(fingerprint_of "${TEST_KEY_DIR}/$3.pub") NAME=\\\"$2\\\" "* ]] || flunk "the added line does not start with the fingerprint and quoted name: $last_line"
+  [[ "$last_line" == *" $(cat "${TEST_KEY_DIR}/$3.pub")" ]] || flunk "the added line does not end with the public key of $3: $last_line"
+}
+
+@test "(core) sshcommand acl-add (duplicate check sees legacy unquoted names)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_a
+  create_test_key key_b
+  save_legacy_line blue deploy-blue
+  save_legacy_line space 'deploy blue'
+  # shellcheck disable=SC2016
+  save_legacy_line ticks 'deploy `x` y'
+  save_legacy_line reordered deploy no-user-rc,no-agent-forwarding,no-X11-forwarding
+  save_legacy_line extra deploy "$DEFAULT_ALLOWED_KEYS,no-pty"
+  save_legacy_line legacy deploy
+
+  # no legacy line of another name, or of this name with changed options, blocks the name
+  saved_lines blue space ticks reordered extra >"$TEST_KEY_DIR/legacy_keys"
+  cp "$TEST_KEY_DIR/legacy_keys" "$authorized_keys"
+  run sshcommand acl-add "$TEST_USER" deploy "${TEST_KEY_DIR}/key_a.pub"
+  echo "acl-add deploy without a legacy deploy line: status $status, output: $output"
+  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_a.pub")"
+  assert_appended_key "$TEST_KEY_DIR/legacy_keys" deploy key_a
+
+  saved_lines blue space ticks reordered extra legacy >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run sshcommand acl-add "$TEST_USER" deploy "${TEST_KEY_DIR}/key_b.pub"
+  echo "acl-add deploy with a legacy deploy line: status $status, output: $output"
+  assert_failure "Duplicate ssh key name"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "the refused acl-add changed authorized_keys"
+
+  run bash -c "SSHCOMMAND_CHECK_DUPLICATE_NAME=false sshcommand acl-add $TEST_USER deploy ${TEST_KEY_DIR}/key_b.pub"
+  echo "acl-add deploy without the duplicate name check: status $status, output: $output"
+  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_b.pub")"
+  assert_appended_key "$TEST_KEY_DIR/expected_keys" deploy key_b
+}
+
+@test "(core) sshcommand acl-remove (a name starting with a quote does not match through the legacy form)" {
+  # baseline: passes before and after the legacy form, which is never built for a name starting with \"
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_foo
+  create_test_key key_other
+  old_template_line foo "${TEST_KEY_DIR}/key_foo.pub" >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run sshcommand acl-remove "$TEST_USER" '\"foo\"'
+  echo "output: $output"
+  echo "status: $status"
+  assert_success ""
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "acl-remove \\\"foo\\\" changed authorized_keys"
+
+  run sshcommand acl-add "$TEST_USER" '\"foo\"' "${TEST_KEY_DIR}/key_other.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_other.pub")"
+}
