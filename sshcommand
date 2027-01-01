@@ -281,6 +281,16 @@ fn-escape-bre() {
   printf '%s' "$l_escaped"
 }
 
+fn-name-refused() {
+  declare desc="Succeeds when the key name holds a byte acl-add refuses to store: a control character, a double quote, a backslash, a dollar sign or a backtick"
+  declare l_name="$1"
+  # bytes are compared in the C locale, so no multibyte character can hide one of them
+  local LC_ALL=C
+
+  # a newline starts a new authorized_keys line, a quote ends the command option, and the login shell expands $, backticks and backslashes inside the quoted name
+  [[ "$l_name" == *[[:cntrl:]\"\\\$\`]* ]]
+}
+
 fn-name-pattern() {
   declare desc="Prints the basic regular expression matching the authorized_keys lines acl-add writes for the given name, or with the form legacy the lines versions before 0.2.0 wrote with the name unquoted, escaping the optional sed delimiter; fails when the name contains a newline, or for the form legacy starts with a backslash and a quote"
   declare l_name="$1" l_delimiter="$2" l_form="${3:-quoted}"
@@ -288,7 +298,7 @@ fn-name-pattern() {
 
   l_escaped="$(fn-escape-bre "$l_name" "$l_delimiter")" || return 1
   if [ "$l_form" != legacy ]; then
-    # the name ends at the first \" followed by a space, so until acl-add refuses quotes and backslashes in names (#308) a stored name containing \" and a space is also matched by the shorter name before it
+    # the name ends at the first \" followed by a space; acl-add refuses quotes and backslashes in names, but a name containing \" and a space stored by an older version is also matched by the shorter name before it
     printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=\\\\\"$l_escaped\\\\\" "
     return 0
   fi
@@ -713,6 +723,10 @@ sshcommand-acl-add() {
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
   fi
 
+  if fn-name-refused "$NAME"; then
+    log-fail "Invalid key name: it must not contain control characters (such as a newline, carriage return or tab), double quotes, backslashes, dollar signs or backticks"
+  fi
+
   USERHOME="$(fn-user-home "$USER")" || exit 1
   FORCED_COMMAND="$(fn-forced-command "$USERHOME")" || exit 1
 
@@ -749,7 +763,7 @@ sshcommand-acl-add() {
       log-fail "Unable to check for a duplicate key: ssh-keygen printed the fingerprint $FINGERPRINT in an unknown form"
     fi
     # only the FINGERPRINT= value at the start of a command option is compared, never a key comment;
-    # the pattern anchored at the start of the line also finds lines whose options a name with a quote in it broke; sshd reads the option keyword in any case
+    # the pattern anchored at the start of the line also finds lines whose options a name with a quote in it, stored by an older version, broke; sshd reads the option keyword in any case
     l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "$(fn-key-options-pattern "$l_literal")" "^[Cc][Oo][Mm][Mm][Aa][Nn][Dd]=$l_literal")" || log-fail "$ERROR_MESSAGE"
     if [ "$l_duplicate" = dup ]; then
       log-fail "Duplicate ssh public key specified"
