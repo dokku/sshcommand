@@ -205,7 +205,7 @@ fn-authorized-keys-error() {
 }
 
 fn-authorized-keys-match() {
-  declare desc="Prints dup when a line of the user's authorized_keys matches one of the regexes or fixed strings, none when no line does or the file is missing, and fails on any other result"
+  declare desc="Prints dup when a line of the user's authorized_keys matches one of the regexes or fixed strings, none when no line does or the file is missing, and fails on any other result; with the mode strict-regex a missing or unreadable file also fails"
   declare l_user="$1" l_userhome="$2" l_mode="$3"
   shift 3
   local l_result
@@ -216,15 +216,22 @@ fn-authorized-keys-match() {
     file="$1"
     mode="$2"
     shift 2
-    if [ ! -e "$file" ]; then
-      echo none
-      exit 0
-    fi
     for pattern do
       set -- "$@" -e "$pattern"
       shift
     done
-    if [ "$mode" = fixed ]; then
+    if [ "$mode" = strict-regex ]; then
+      # the file is read by cat, whose status reports read errors, so a file that cannot be read is never read as no match
+      if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        printf "%s is not a readable regular file\n" "$file" >&2
+        exit 1
+      fi
+      content="$(cat -- "$file")" || exit 1
+      printf "%s\n" "$content" | LC_ALL=C grep -q "$@"
+    elif [ ! -e "$file" ]; then
+      echo none
+      exit 0
+    elif [ "$mode" = fixed ]; then
       LC_ALL=C grep -q -F "$@" "$file"
     else
       LC_ALL=C grep -q "$@" "$file"
@@ -299,6 +306,212 @@ fn-name-pattern() {
   printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=$l_escaped \`cat [^\`]*$l_suffix"
 }
 
+fn-fingerprint-parse() (
+  declare desc="Prints the ssh-keygen hash algorithm and the fingerprint with its prefix in the case ssh-keygen prints, or fails when the value is not a SHA256 fingerprint or an MD5 fingerprint with or without its prefix"
+  declare l_fingerprint="$1"
+  local LC_ALL=C
+
+  # nocasematch would make the base64 check ignore case; this function runs in a subshell, so the change stays here
+  shopt -u nocasematch
+  if [[ "$l_fingerprint" == *$'\n'* ]]; then
+    return 1
+  fi
+
+  # a SHA256 digest is 32 bytes, so the 43rd base64 character carries 4 bits and 2 zero bits, and ssh-keygen prints no padding
+  if [[ "$l_fingerprint" =~ ^[Ss][Hh][Aa]256:([A-Za-z0-9+/]{42}[AEIMQUYcgkosw048])$ ]]; then
+    printf 'sha256\nSHA256:%s\n' "${BASH_REMATCH[1]}"
+  elif [[ "$l_fingerprint" =~ ^([Mm][Dd]5:)?(([0-9A-Fa-f]{2}:){15}[0-9A-Fa-f]{2})$ ]]; then
+    printf 'md5\nMD5:%s\n' "${BASH_REMATCH[2],,}"
+  else
+    return 1
+  fi
+)
+
+fn-fingerprint-literal-pattern() {
+  declare desc="Prints the basic regular expression matching \"FINGERPRINT= followed by the parsed fingerprint and a space, with the prefix and the MD5 hex digits in any case and an MD5 fingerprint with or without its prefix, escaping the optional sed delimiter"
+  declare l_algorithm="$1" l_fingerprint="$2" l_delimiter="$3"
+  local l_char l_index l_value l_pattern=""
+
+  if [ "$l_algorithm" = md5 ]; then
+    l_value="${l_fingerprint#MD5:}"
+    for ((l_index = 0; l_index < ${#l_value}; l_index++)); do
+      l_char="${l_value:l_index:1}"
+      if [[ "$l_char" == [a-f] ]]; then
+        l_pattern+="[$l_char${l_char^^}]"
+      else
+        l_pattern+="$l_char"
+      fi
+    done
+    printf '%s' "\"FINGERPRINT=\\([Mm][Dd]5:\\)\\{0,1\\}$l_pattern "
+    return 0
+  fi
+
+  # the base64 characters of a SHA256 fingerprint are case-sensitive
+  l_value="$(fn-escape-bre "${l_fingerprint#SHA256:}" "$l_delimiter")" || return 1
+  printf '%s' "\"FINGERPRINT=[Ss][Hh][Aa]256:$l_value "
+}
+
+fn-key-options-pattern() {
+  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line, an options field that holds a command option starting with FINGERPRINT= and the spaces and tabs after it"
+  local l_pattern l_quoted l_quoted_value l_unquoted l_unquoted_commas
+
+  # as in OpenSSH, fields end at a space or tab (written % below), and a backslash only escapes a quote that follows it, so a run of backslashes before a quote escapes the quote and never ends a value;
+  # every run of backslashes is followed by a character other than a backslash, so a quote after the runs below is never escaped
+  l_quoted_value='[^"\\]*\(\\\\*[^\\][^"\\]*\)*'
+  l_quoted="\"$l_quoted_value\""
+  # unquoted text of an option before command=, where an unquoted comma ends the option
+  l_unquoted='[^%",\\]*\(\\\\*[^%\\,][^%",\\]*\)*'
+  # unquoted text of the options after the command option, up to the first unquoted space or tab
+  l_unquoted_commas='[^%"\\]*\(\\\\*[^%\\][^%"\\]*\)*'
+  l_pattern="^[%]*\\($l_unquoted\\($l_quoted$l_unquoted\\)*,\\)*command=\"FINGERPRINT=$l_quoted_value\"$l_unquoted_commas\\($l_quoted$l_unquoted_commas\\)*[%][%]*"
+  printf '%s' "${l_pattern//%/$' \t'}"
+}
+
+fn-key-field-pattern() {
+  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line whose options hold a command option starting with FINGERPRINT=, the key type and the given base64 key, escaping the optional sed delimiter; fails when the key is not base64"
+  declare l_key="$1" l_delimiter="$2"
+  local l_escaped
+
+  if [[ ! "$l_key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
+    return 1
+  fi
+  l_escaped="$(fn-escape-bre "$l_key" "$l_delimiter")" || return 1
+  printf '%s' "$(fn-key-options-pattern)[^"$' \t'"][^"$' \t'"]*["$' \t'"]["$' \t'"]*$l_escaped"
+}
+
+fn-authorized-keys-fingerprint-scan() {
+  declare desc="Reads the user's authorized_keys as the user and prints l when a line matches the literal regex, w when ssh-keygen cannot compute MD5 fingerprints, b and the key for each key in the key field of a line with a FINGERPRINT= command whose fingerprint ssh-keygen computes as the given one, and e; fails when the file cannot be read or ssh-keygen fails"
+  declare l_user="$1" l_userhome="$2" l_algorithm="$3" l_fingerprint="$4" l_literal="$5"
+  local l_fields l_marker l_output l_protocol
+
+  # the key type and the key, the first two fields after the options, which end at a space or tab as in OpenSSH
+  l_fields='^\([^%][^%]*\)[%][%]*\([^%][^%]*\)\([%].*\)\{0,1\}$'
+  l_fields="${l_fields//%/$' \t'}"
+
+  # the end record of the scan stream is new for every run, so no line of the file can stand in for it
+  l_marker="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" || return 1
+  if [[ ! "$l_marker" =~ ^[0-9a-f]{32}$ ]]; then
+    return 1
+  fi
+  l_marker="#sshcommand-scan-end-$l_marker"
+
+  # shellcheck disable=SC2016
+  l_output="$(fn-run-as-user "$l_user" /bin/sh -c '
+    export LC_ALL=C
+    file="$1"
+    algorithm="$2"
+    fingerprint="$3"
+    literal="$4"
+    options="$5"
+    fields="$6"
+    marker="$7"
+    # a valid RSA key, a type every supported OpenSSH reads, that only checks whether ssh-keygen can compute MD5 fingerprints
+    probe="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDIokEZ/TsWuh0K+7nKqk3VAq7FMrANzJOszXuFi9n1Yrhls1p0VB66e438V5wJYosHfKepI9NSEfyo9+cVcX992ZUxAk9tnsqEwCqFg3u89mZ1Vvs300VHRarNMHesCaYr/IFL1pm9Al2yqc7yxiaOqT+l/d+UZN6hC+4IZurutzOt0Q+GC+r0V5QzGvB5F5NZXEg6qREtlkWZF21gV9a6vqHtsMV8s57TExwu/RXLJG5ImbP02BDyQnBfeeaNRRuk5h1Dhs3mbWHdHHrI9/cEeQO3wq3cwnENOXPljckr2L41RMYDotRO34eaLRMQpCdEYq5OI7DZNzqt4/RLRLbn"
+    vt="$(printf "\v")"
+    ff="$(printf "\f")"
+    cr="$(printf "\r")"
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+      printf "%s is not a readable regular file\n" "$file" >&2
+      exit 1
+    fi
+    if ! command -v ssh-keygen >/dev/null; then
+      echo "ssh-keygen is not installed" >&2
+      exit 1
+    fi
+
+    # cat reports read errors in its status, so a file that cannot be read completely is never read as no match
+    content="$(cat -- "$file")" || exit 1
+    case "
+$content
+" in
+      *"
+$marker
+"*)
+        printf "%s already holds the end record of the scan\n" "$file" >&2
+        exit 1
+        ;;
+    esac
+
+    # ssh-keygen may refuse MD5, as on FIPS systems, where OpenSSH fails with sshkey_fingerprint failed; then only the stored fingerprints are matched, and any other failure stops the scan
+    no_md5=""
+    if [ "$algorithm" = md5 ]; then
+      result="$(printf "%s\n" "$probe" | ssh-keygen -l -E md5 -f - 2>&1)"
+      status=$?
+      if [ "$status" -ne 0 ]; then
+        case "$status:$result" in
+          255:*"sshkey_fingerprint fail"* | 255:*"Invalid hash algorithm"* | 255:*"not allowed in FIPS mode"*)
+            no_md5=1
+            echo w
+            ;;
+          *)
+            printf "%s\n" "$result" >&2
+            exit 1
+            ;;
+        esac
+      fi
+    fi
+
+    # one pass prints l for a line matching the stored fingerprint, k with the key type and key of each line whose options hold a FINGERPRINT= command, and x for the end record
+    # appended to the file, so a stream cut anywhere, by a failed printf or sed, ends without x and the scan fails
+    printf "%s\n%s\n" "$content" "$marker" | sed -n \
+      -e "\${" -e "/^$marker\$/{" -e "s/.*/x/p" -e "q" -e "}" -e "}" \
+      -e "h" -e "\\|$literal|{" -e "s/.*/l/p" -e "g" -e "}" \
+      -e "\\|$options|!d" -e "s|$options||" -e "s|$fields|k \\1 \\2|p" | {
+      while IFS=" " read -r record type key; do
+        case "$record" in
+          x) exit 0 ;;
+          l)
+            echo l
+            continue
+            ;;
+          k) ;;
+          *) exit 1 ;;
+        esac
+        key="${key%"$cr"}"
+        case "$key" in
+          *"$vt"* | *"$ff"* | *"$cr"*)
+            printf "%s holds a key with a vertical tab, form feed or carriage return inside it, which OpenSSH may read as a valid key; edit that line by hand\n" "$file" >&2
+            exit 1
+            ;;
+          "" | *[!A-Za-z0-9+/=]*)
+            # not base64, so neither ssh-keygen nor sshd can read it; it is only matched by its stored fingerprint
+            continue
+            ;;
+        esac
+        if [ -n "$no_md5" ]; then
+          continue
+        fi
+        # only the key type and key reach ssh-keygen, so the fingerprint is the one of exactly this key field
+        result="$(printf "%s %s\n" "$type" "$key" | ssh-keygen -l -E "$algorithm" -f - 2>&1)"
+        status=$?
+        if [ "$status" -eq 0 ]; then
+          case " $result " in
+            *" $fingerprint "*) printf "b %s\n" "$key" ;;
+          esac
+          continue
+        fi
+        # a key this ssh-keygen cannot read, such as a damaged key or a type it no longer supports, is only matched by its stored fingerprint
+        case "$result" in
+          *"is not a public key file"*) ;;
+          *)
+            printf "%s\n" "$result" >&2
+            exit 1
+            ;;
+        esac
+      done
+      printf "The scan of %s stopped before the end of the file\n" "$file" >&2
+      exit 1
+    } || exit 1
+    echo e
+  ' sh "$l_userhome/.ssh/authorized_keys" "$l_algorithm" "$l_fingerprint" "$l_literal" "$(fn-key-options-pattern)" "$l_fields" "$l_marker" </dev/null)" || return 1
+
+  # the scan answers explicitly and ends with e, so a cut or failed run is never read as nothing to remove
+  l_protocol=$'^((l|w|b [A-Za-z0-9+/]+={0,2})\n)*e$'
+  if [[ ! "$l_output" =~ $l_protocol ]]; then
+    return 1
+  fi
+  printf '%s' "${l_output%e}"
+}
 fn-user-home() {
   declare desc="Prints the home directory in the passwd entry of the given user"
   declare l_user="$1"
@@ -419,7 +632,7 @@ sshcommand-create() {
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_duplicate l_patterns
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_duplicate l_key l_patterns
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -461,6 +674,14 @@ sshcommand-acl-add() {
     if [ "$l_duplicate" = dup ]; then
       log-fail "Duplicate ssh public key specified"
     fi
+
+    # the key itself is compared, so a line that stores the key under an older fingerprint format, such as MD5, is a duplicate too
+    read -r _ l_key _ <<<"$KEY"
+    KEY_PATTERN="$(fn-key-field-pattern "${l_key%$'\r'}")" || log-fail "Invalid ssh public key"
+    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "${KEY_PATTERN}[[:space:]]" "$KEY_PATTERN\$")" || log-fail "$ERROR_MESSAGE"
+    if [ "$l_duplicate" = dup ]; then
+      log-fail "Duplicate ssh public key specified"
+    fi
   fi
 
   ALLOWED_KEYS="${SSHCOMMAND_ALLOWED_KEYS:="no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding"}"
@@ -498,18 +719,66 @@ sshcommand-acl-remove() {
 sshcommand-acl-remove-by-fingerprint() {
   declare desc="Removes SSH key by fingerprint"
   declare USER="$1" FINGERPRINT="$2"
-  local ERROR_MESSAGE USERHOME
+  local ERROR_MESSAGE USERHOME l_algorithm l_check_patterns=() l_found=false l_key l_line l_parsed l_pattern l_rest l_scan l_sed_args=() l_status
+  local -A l_seen=()
 
   if [[ -z "$USER" ]] || [[ -z "$FINGERPRINT" ]]; then
     log-fail "Usage: sshcommand acl-remove-by-fingerprint" "$(fn-args "sshcommand-acl-remove-by-fingerprint")"
   fi
 
-  USERHOME="$(fn-user-home "$USER")" || exit 1
+  l_parsed="$(fn-fingerprint-parse "$FINGERPRINT")" \
+    || log-fail "Invalid fingerprint, expected SHA256: followed by 43 base64 characters, or 16 colon-separated hex pairs with or without the MD5: prefix, as printed by ssh-keygen -l or sshcommand list"
+  l_algorithm="${l_parsed%%$'\n'*}"
+  FINGERPRINT="${l_parsed#*$'\n'}"
 
+  USERHOME="$(fn-user-home "$USER")" || exit 1
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
-  # shellcheck disable=SC1117
-  fn-run-as-user "$USER" sed --in-place "\#\"FINGERPRINT=$FINGERPRINT #d" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+
+  # every value passed to sed and grep below is built from the validated fingerprint or a base64 key, escaped;
+  # lines storing the fingerprint are matched by that text, in any case for the prefix and MD5 hex digits, and for MD5 with or without the prefix older versions left out
+  l_sed_args=(-e "/$(fn-fingerprint-literal-pattern "$l_algorithm" "$FINGERPRINT" /)/d")
+  l_check_patterns=("$(fn-fingerprint-literal-pattern "$l_algorithm" "$FINGERPRINT")")
+
+  # lines of a key whose computed fingerprint it is are matched by the key field
+  l_scan="$(fn-authorized-keys-fingerprint-scan "$USER" "$USERHOME" "$l_algorithm" "$FINGERPRINT" "${l_check_patterns[0]}")" || log-fail "$ERROR_MESSAGE"
+  # the lines are split with parameter expansion, so no here-string can fail part-way
+  l_rest="$l_scan"
+  while [[ -n "$l_rest" ]]; do
+    l_line="${l_rest%%$'\n'*}"
+    if [[ "$l_rest" == *$'\n'* ]]; then
+      l_rest="${l_rest#*$'\n'}"
+    else
+      l_rest=""
+    fi
+    if [[ "$l_line" == l ]]; then
+      l_found=true
+    elif [[ "$l_line" == w ]]; then
+      log-warn "Unable to compute MD5 fingerprints with ssh-keygen, which may not allow MD5 on this system, so only lines that store this fingerprint are removed"
+    elif [[ "$l_line" == "b "* ]]; then
+      l_found=true
+      l_key="${l_line#b }"
+      if [[ -z "${l_seen[$l_key]}" ]]; then
+        l_seen[$l_key]=1
+        l_pattern="$(fn-key-field-pattern "$l_key" /)" || log-fail "$ERROR_MESSAGE"
+        l_sed_args+=(-e "/${l_pattern}[[:space:]]/d" -e "/$l_pattern\$/d")
+        l_pattern="$(fn-key-field-pattern "$l_key")" || log-fail "$ERROR_MESSAGE"
+        l_check_patterns+=("${l_pattern}[[:space:]]" "$l_pattern\$")
+      fi
+    fi
+  done
+
+  if [[ "$l_found" != true ]]; then
+    log-fail "No key with fingerprint $FINGERPRINT is authorized for $USER"
+  fi
+
+  fn-run-as-user "$USER" env LC_ALL=C sed --in-place "${l_sed_args[@]}" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
+
+  # a line of the key appended while sed rewrote the file would still authorize it
+  l_status="$(fn-authorized-keys-match "$USER" "$USERHOME" strict-regex "${l_check_patterns[@]}")" || log-fail "$ERROR_MESSAGE"
+  if [ "$l_status" = dup ]; then
+    log-fail "The key with fingerprint $FINGERPRINT is still authorized for $USER: authorized_keys changed during the removal, run the command again"
+  fi
 }
 
 sshcommand-list() {
