@@ -1,0 +1,7 @@
+docs:
+  - getting-started.md
+  - command-reference.md
+  - keys.md
+  - how-logins-work.md
+  - running-as-root.md
+  - upgrading.md
