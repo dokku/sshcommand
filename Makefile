@@ -86,6 +86,7 @@ build/deb/$(NAME)_$(VERSION)_all.deb: build/linux/$(NAME)
 		--depends jq \
 		--depends libc-bin \
 		--depends openssh-client \
+		--deb-recommends keyutils \
 		--description "$$PACKAGE_DESCRIPTION" \
 		--input-type dir \
 		--license 'MIT License' \

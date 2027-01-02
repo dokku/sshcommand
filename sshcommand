@@ -189,16 +189,15 @@ fn-run-as-user-su() {
 }
 
 fn-run-detached() (
-  declare desc="Runs a command from / in a new session without a controlling terminal, with only a fixed PATH and the C locale in its environment, giving it a copy of the finite stdin in a file and passing its output through pipes, and ends its process group when it does not finish within SSHCOMMAND_AS_USER_TIMEOUT seconds; the first argument is the user it runs as, for the error"
+  declare desc="Runs a command from / in a new session without a controlling terminal, with only a fixed PATH and the C locale in its environment, in a new session keyring where keyctl is installed, giving it a copy of the finite stdin in a file and passing its output through pipes, and ends its process group when it does not finish within SSHCOMMAND_AS_USER_TIMEOUT seconds; the first argument is the user it runs as, for the error"
   declare l_user="$1"
   shift
-  local l_alive_r l_alive_w l_bash="$BASH" l_fd l_input l_input_r l_input_w l_limit="${SSHCOMMAND_AS_USER_TIMEOUT:-600}" l_lock="${SSHCOMMAND_LOCK_FD:-}" l_mark="" l_mark_r l_mark_w l_pid l_status=0
+  local l_alive_r l_alive_w l_bash="$BASH" l_fd l_input l_input_r l_input_w l_keyctl l_keyctl_error l_keyctl_status l_keyring=() l_limit="${SSHCOMMAND_AS_USER_TIMEOUT:-600}" l_lock="${SSHCOMMAND_LOCK_FD:-}" l_mark="" l_mark_r l_mark_w l_null l_pid l_startup=2 l_status=0
   # shellcheck disable=SC2016
   local l_supervisor='
-    # the stderr of the caller is kept on fd 6 for the command and for the errors of the two readers of its output, and this shell and the subshells it starts write to /dev/null:
-    # bash prints a notice for a job killed by a signal, such as the watcher below, whenever it next waits for a command or reads a line of this script, so the notice never reaches the caller whatever the timing;
-    # when the caller closed its stderr, fd 6 is /dev/null, so the readers still start and the output still reaches the caller
-    exec 6>&2 2>/dev/null || exec 6>/dev/null 2>/dev/null
+    # the stderr of the caller comes on fd 6, for the command and for the errors of the two readers of its output, and this shell and the subshells it starts write to /dev/null:
+    # bash prints a notice for a job killed by a signal, such as the watcher below, whenever it next waits for a command or reads a line of this script, so the notice never reaches the caller whatever the timing
+    exec 2>/dev/null
     limit="$1"
     shift
     # the watcher ends this whole process group when the limit passes or when the pipe on fd 4 ends because fn-run-detached is gone;
@@ -257,6 +256,24 @@ fn-run-detached() (
     exec {l_lock}</dev/null
   fi
 
+  # runuser and su keep the session keyring of the caller unless their PAM configuration runs pam_keyinit.so force, and in a login session it links the user keyring of the caller,
+  # so where keyctl from keyutils is installed the command starts in a new, empty session keyring that root joins before the switch, and the user never holds the caller's keys;
+  # where the keyring system calls are blocked, as by the default seccomp profile of docker (EPERM) or a kernel without keys (ENOSYS), they are blocked for the command too, so it runs without one;
+  # any other failure, such as a join refused while they work because the key quota is used up, or a keyctl that cannot run, would leave the command with the caller's keyring, so it never runs;
+  # keyctl reads the error text from strerror, so it runs with the C locale for the comparison
+  local l_blocked=$'^[^\n]*: (Operation not permitted|Function not implemented)$'
+  if l_keyctl="$(fn-command-path keyctl)"; then
+    if "$l_keyctl" session - true >/dev/null 2>/dev/null; then
+      l_keyring=("$l_keyctl" session -)
+    else
+      l_keyctl_status=0
+      l_keyctl_error="$(LC_ALL=C "$l_keyctl" show @s 2>&1 >/dev/null)" || l_keyctl_status=$?
+      if [[ "$l_keyctl_status" -ne 1 ]] || ! [[ "$l_keyctl_error" =~ $l_blocked ]]; then
+        log-fail "Unable to run a command as $l_user: keyctl cannot join a new session keyring, for example because the key quota is used up, and without one the command would hold the session keyring of the caller; run keyctl session - true as root to see why"
+      fi
+    fi
+  fi
+
   # the input is copied into a temporary file in /tmp only root can open, removed before the copy, and the command reads it from there:
   # a regular file never blocks root, whatever the command or a process of the user it leaves behind does with it,
   # and the command only starts once all of the input is there, so it never sees part of it as the whole
@@ -289,10 +306,18 @@ fn-run-detached() (
   # the command and the pipes that carry its output run in a new session and process group, so the watcher's kill ends every process root waits for, and the user's processes with them unless a program such as su moves them to a session of their own;
   # stdout and stderr go through pipes so the command never holds the caller's terminal;
   # the environment is reset before the command switches users, so no process of the user ever holds root's variables, which the user could read in /proc;
-  # bash turns job control off in this subshell even when SHELLOPTS=monitor turns it on for sshcommand, so setsid never leads a process group of its own, never forks, and $! is the new session
-  setsid env -i PATH="$PATH" "$l_bash" -c "$l_supervisor" bash "$l_limit" "$@" 0<&"$l_input_r" 4<&"$l_alive_r" 5>&"$l_mark_w" {l_input_r}<&- {l_alive_r}<&- {l_alive_w}>&- {l_mark_r}<&- {l_mark_w}>&- {l_lock}>&- &
+  # bash turns job control off in this subshell even when SHELLOPTS=monitor turns it on for sshcommand, so setsid never leads a process group of its own, never forks, and $! is the new session;
+  # keyctl joins the new session keyring as root and execs env without a fork, so $! is still the new session, and nothing the supervisor starts holds the caller's keyring;
+  # the stderr of the caller goes to the supervisor on fd 6, and when the caller closed it, fd 6 is /dev/null, so the readers still start and the output still reaches the caller;
+  # keyctl prints the keyring it joined on stderr, so only while keyctl is used, the errors of setsid, keyctl, env and bash as they start go to /dev/null, and a start that fails is reported below
+  true 6>&2 || exec 2>/dev/null
+  exec {l_null}>/dev/null
+  if [[ "${#l_keyring[@]}" -gt 0 ]]; then
+    l_startup="$l_null"
+  fi
+  setsid "${l_keyring[@]}" env -i PATH="$PATH" "$l_bash" -c "$l_supervisor" bash "$l_limit" "$@" 0<&"$l_input_r" 4<&"$l_alive_r" 5>&"$l_mark_w" 6>&2 2>&"$l_startup" {l_input_r}<&- {l_alive_r}<&- {l_alive_w}>&- {l_mark_r}<&- {l_mark_w}>&- {l_lock}>&- {l_null}>&- &
   l_pid=$!
-  exec {l_input_r}<&- {l_alive_r}<&- {l_mark_w}>&-
+  exec {l_input_r}<&- {l_alive_r}<&- {l_mark_w}>&- {l_null}>&-
   # the notice bash prints for a killed background job is not shown
   wait "$l_pid" 2>/dev/null || l_status=$?
   # the supervisor always ends with a KILL, so the status comes from the mark it wrote first: "s" and the status of the command, or "t" from the watcher at the limit;
@@ -305,6 +330,13 @@ fn-run-detached() (
     l_status="${BASH_REMATCH[1]}"
   elif [ "$l_mark" = t ]; then
     printf '%s\n' "Stopped the command run as $l_user after $l_limit seconds, the limit SSHCOMMAND_AS_USER_TIMEOUT sets: it did not finish, for example because a file it opened is a named pipe" >&2 || true
+  elif [[ "$l_status" -ne 137 ]]; then
+    # the supervisor always ends with a KILL, so any other status means it never started, as when keyctl cannot join the keyring, or a signal such as TERM ended it
+    if [[ "${#l_keyring[@]}" -gt 0 ]]; then
+      printf '%s\n' "The command run as $l_user did not start, or was stopped before it finished (status $l_status); sshcommand tried to start it through keyctl in a new session keyring and hid its startup errors, so run keyctl session - true as root to see whether one can be joined" >&2 || true
+    else
+      printf '%s\n' "The command run as $l_user did not start, or was stopped before it finished (status $l_status)" >&2 || true
+    fi
   fi
   exit "$l_status"
 )
