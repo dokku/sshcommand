@@ -11,6 +11,11 @@ setup() {
   # a test that starts sshcommand in the background sets these; teardown ends its processes and removes the directory
   BACKGROUND_PID=""
   ROOT_CWD=""
+  # prepare_shim sets these; teardown removes each shim it made way for and puts back the program it moved aside
+  INSTALLED_SHIMS=()
+  SHIM_BACKUP_DIR=""
+  # record_zombies sets this; nothing_left_behind does not count the zombies in it
+  ZOMBIES_BEFORE=""
   create_user
   create_test_key "$TEST_KEY_NAME"
 }
@@ -19,6 +24,16 @@ teardown() {
   local moved_home
   if [[ -n "$BACKGROUND_PID" ]]; then
     kill_background_processes
+  fi
+  local program
+  for program in "${INSTALLED_SHIMS[@]}"; do
+    rm -f "/usr/local/bin/$program"
+    if [[ -e "$SHIM_BACKUP_DIR/$program" ]] || [[ -L "$SHIM_BACKUP_DIR/$program" ]]; then
+      mv -T -- "$SHIM_BACKUP_DIR/$program" "/usr/local/bin/$program"
+    fi
+  done
+  if [[ -n "$SHIM_BACKUP_DIR" ]]; then
+    rm -rf "$SHIM_BACKUP_DIR"
   fi
   if [[ -n "$ROOT_CWD" ]]; then
     rm -rf "$ROOT_CWD"
@@ -957,13 +972,13 @@ USER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   done
 }
 
-# sets USER_GREP_PID to a process of the test user that runs grep
-find_user_grep() {
+# sets USER_READ_PID to a process of the test user that runs head, which reads authorized_keys
+find_user_head() {
   local dir uid
   uid="$(id -u "$TEST_USER")"
   for dir in /proc/[0-9]*; do
-    if [[ "$(stat -c %u "$dir" 2>/dev/null)" == "$uid" ]] && [[ "$(tr '\0' ' ' <"$dir/cmdline" 2>/dev/null)" == "grep "* ]]; then
-      USER_GREP_PID="${dir#/proc/}"
+    if [[ "$(stat -c %u "$dir" 2>/dev/null)" == "$uid" ]] && [[ "$(tr '\0' ' ' <"$dir/cmdline" 2>/dev/null)" == "head "* ]]; then
+      USER_READ_PID="${dir#/proc/}"
       return 0
     fi
   done
@@ -972,17 +987,17 @@ find_user_grep() {
 
 @test "(core) sshcommand acl-add (the user cannot read root's environment while a check runs)" {
   local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" acl_status=0 environ
-  USER_GREP_PID=""
+  USER_READ_PID=""
   make_scratch_dir
-  # the user replaces authorized_keys with a FIFO, so the duplicate name check blocks in grep until the user writes to it
+  # the user replaces authorized_keys with a FIFO, so the duplicate name check blocks in its single read, by head, until the user writes to it
   runuser -u "$TEST_USER" -- sh -c 'rm -f "$1" && mkfifo "$1"' _ "$authorized_keys"
 
   SSHCOMMAND_TEST_SECRET=hunter2 PATH="/nonexistent/root-path:$PATH" setsid sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" 3>&- &
   BACKGROUND_PID=$!
 
   # everything that can block runs before the assertions, with a time limit, and teardown ends what is left
-  wait_until find_user_grep
-  environ="$(runuser -u "$TEST_USER" -- cat "/proc/$USER_GREP_PID/environ" | tr '\0' '\n')" || true
+  wait_until find_user_head
+  environ="$(runuser -u "$TEST_USER" -- cat "/proc/$USER_READ_PID/environ" | tr '\0' '\n')" || true
   # one line that matches the name check, so acl-add stops with a duplicate name after this single read
   timeout 10 runuser -u "$TEST_USER" -- sh -c 'printf "%s\n" "$2" >"$1"' _ "$authorized_keys" 'command="FINGERPRINT=x NAME=\"user1\" ssh-ed25519 AAAA'
   wait_until process_group_gone "$BACKGROUND_PID"
@@ -990,13 +1005,13 @@ find_user_grep() {
   BACKGROUND_PID=""
   rm -f "$authorized_keys"
 
-  echo "grep environment: $environ"
+  echo "head environment: $environ"
   echo "acl-add status $acl_status, stderr: $(cat "$SCRATCH_DIR/stderr")"
   assert_equal 1 "$acl_status"
   assert_equal "Duplicate ssh key name" "$(cat "$SCRATCH_DIR/stderr")"
   [[ "$environ" != *hunter2* ]] || flunk "the user read root's SSHCOMMAND_TEST_SECRET"
   [[ "$environ" != *root-path* ]] || flunk "the user read root's PATH"
-  [[ $'\n'"$environ"$'\n' == *$'\n'"PATH=$USER_PATH"$'\n'* ]] || flunk "the environment of the user's grep does not hold the fixed PATH"
+  [[ $'\n'"$environ"$'\n' == *$'\n'"PATH=$USER_PATH"$'\n'* ]] || flunk "the environment of the user's head does not hold the fixed PATH"
 }
 
 @test "(core) sshcommand acl-add (writable authorized_keys the user does not own)" {
@@ -2326,18 +2341,19 @@ run_with_stub() {
   local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
   add_named_key k key_k
   cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
-  mkdir -p "$LINKED_DIR/cat" "$LINKED_DIR/ssh-keygen"
+  mkdir -p "$LINKED_DIR/head" "$LINKED_DIR/ssh-keygen"
+  # the read of the file, head -c LIMIT -- FILE, copies part of it and then fails
   # shellcheck disable=SC2016
-  printf '#!/bin/sh\nhead -c 20 "$2"\necho "cat: read error" >&2\nexit 1\n' >"$LINKED_DIR/cat/cat"
+  printf '#!/bin/sh\nfor arg do file="$arg"; done\n/usr/bin/head -c 20 -- "$file"\necho "head: read error" >&2\nexit 1\n' >"$LINKED_DIR/head/head"
   printf '#!/bin/sh\necho "Segmentation fault" >&2\nexit 139\n' >"$LINKED_DIR/ssh-keygen/ssh-keygen"
-  chmod 0755 "$LINKED_DIR/cat/cat" "$LINKED_DIR/ssh-keygen/ssh-keygen"
+  chmod 0755 "$LINKED_DIR/head/head" "$LINKED_DIR/ssh-keygen/ssh-keygen"
 
-  # the scan is the call fn-run-as-user USER /bin/sh -c SCRIPT sh FILE ALGORITHM ...: its user switch fails, it ends without e, cat fails after part of the file, ssh-keygen crashes
+  # the scan is the call fn-run-as-user USER /bin/sh -c SCRIPT sh FILE ALGORITHM ...: its user switch fails, it ends without e, head fails after part of the file, ssh-keygen crashes
   local stub
   for stub in \
     'fn-run-as-user() { if [[ "$7" == sha256 ]]; then return 1; fi; real-run-as-user "$@"; }' \
     'fn-run-as-user() { if [[ "$7" == sha256 ]]; then echo l; return 0; fi; real-run-as-user "$@"; }' \
-    "fn-run-as-user() { if [[ \"\$7\" == sha256 ]]; then shift; PATH=\"$LINKED_DIR/cat:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }" \
+    "fn-run-as-user() { if [[ \"\$7\" == sha256 ]]; then shift; PATH=\"$LINKED_DIR/head:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }" \
     "fn-run-as-user() { if [[ \"\$7\" == sha256 ]]; then shift; PATH=\"$LINKED_DIR/ssh-keygen:\$PATH\" \"\$@\"; return; fi; real-run-as-user \"\$@\"; }"; do
     run_with_stub "$stub" sshcommand-acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_k)"
     assert_failure
@@ -4070,4 +4086,606 @@ written_options() {
   run env BASHOPTS=xpg_echo sshcommand list "$TEST_USER"
   echo "list with xpg_echo: status $status, output: $output"
   assert_success "$(list_text_line "$(sha256_of key_opts)" opts "$value")"
+}
+
+# the error fn-run-detached prints when a command run as the test user does not finish within $1 seconds, by default 2
+timeout_line() {
+  echo "Stopped the command run as ${TEST_USER} after ${1:-2} seconds, the limit SSHCOMMAND_AS_USER_TIMEOUT sets: it did not finish, for example because a file it opened is a named pipe"
+}
+
+size_error() {
+  echo "/home/${TEST_USER}/.ssh/authorized_keys is larger than 16 MiB (16777216 bytes), the most the checks of acl-add and acl-remove-by-fingerprint read; acl-remove still removes keys by name, or edit the file by hand"
+}
+
+# replaces authorized_keys with a FIFO, as the test user
+fifo_authorized_keys() {
+  # shellcheck disable=SC2016
+  runuser -u "$TEST_USER" -- sh -c 'rm -f "$1" && mkfifo "$1"' _ "/home/${TEST_USER}/.ssh/authorized_keys"
+}
+
+# runs sshcommand with the arguments after $1 in the background, in a session of its own, with SSHCOMMAND_AS_USER_TIMEOUT set to $1, waits at most 10 s for it to end and sets LIMITED_STATUS;
+# its output goes to SCRATCH_DIR/stdout and SCRATCH_DIR/stderr, and teardown ends what is left, also when the wait fails
+run_limited() {
+  local limit="$1"
+  shift
+  if [[ -z "$SCRATCH_DIR" ]]; then
+    make_scratch_dir
+  fi
+  SSHCOMMAND_AS_USER_TIMEOUT="$limit" setsid sshcommand "$@" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
+  BACKGROUND_PID=$!
+  wait_until process_group_gone "$BACKGROUND_PID"
+  LIMITED_STATUS=0
+  wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+  echo "sshcommand $*: status $LIMITED_STATUS, stdout: $(cat "$SCRATCH_DIR/stdout"), stderr: $(cat "$SCRATCH_DIR/stderr")"
+}
+
+# makes way for a shim at /usr/local/bin/$1, the directory the fixed PATH of commands run as the user searches first, by moving any program already there aside for teardown to put back;
+# the caller then writes the shim, which teardown removes
+prepare_shim() {
+  local program="$1" path="/usr/local/bin/$1" installed
+  # a shim this test already made way for is simply written again
+  for installed in "${INSTALLED_SHIMS[@]}"; do
+    if [[ "$installed" == "$program" ]]; then
+      return 0
+    fi
+  done
+  if [[ -z "$SHIM_BACKUP_DIR" ]]; then
+    SHIM_BACKUP_DIR="$(mktemp -d /tmp/sshcommand-shims.XXXXXX)"
+    chmod 0755 "$SHIM_BACKUP_DIR"
+  fi
+  if [[ -e "$path" ]] || [[ -L "$path" ]]; then
+    # a program is only recorded once it is moved aside, so teardown never removes a program it cannot put back
+    mv -T -- "$path" "$SHIM_BACKUP_DIR/$program" || return 1
+  fi
+  INSTALLED_SHIMS+=("$program")
+}
+
+# prints the program a shim for $1 runs: the one prepare_shim moved aside, or the one in the system directories
+shim_real() {
+  if [[ -e "$SHIM_BACKUP_DIR/$1" ]]; then
+    echo "$SHIM_BACKUP_DIR/$1"
+  else
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v "$1"
+  fi
+}
+
+# installs one shim as cat and as head that counts the reads of authorized_keys by either program as the test user
+# and right before read number $1 replaces authorized_keys with what $2 names: fifo, or zero for a symlink to /dev/zero; so the swap comes at the same read whichever program reads the file
+install_swap_shim() {
+  local nth="$1" what="$2" program swap
+  if [[ -z "$SCRATCH_DIR" ]]; then
+    make_scratch_dir
+  fi
+  case "$what" in
+    fifo) swap='mkfifo "$ak"' ;;
+    zero) swap='ln -s /dev/zero "$ak"' ;;
+  esac
+  : >"$SCRATCH_DIR/reads"
+  chown "$TEST_USER" "$SCRATCH_DIR/reads"
+  for program in cat head; do
+    prepare_shim "$program"
+    # shellcheck disable=SC2016
+    printf '%s\n' '#!/bin/sh' \
+      "ak='/home/${TEST_USER}/.ssh/authorized_keys' count='$SCRATCH_DIR/reads' uid='$(id -u "$TEST_USER")'" \
+      'last=""' \
+      'for arg do last="$arg"; done' \
+      'if [ "$(id -u)" = "$uid" ] && [ "$last" = "$ak" ]; then' \
+      '  n=0' \
+      '  read -r n <"$count" || n=0' \
+      '  n=$((n + 1))' \
+      '  echo "$n" >"$count"' \
+      "  if [ \"\$n\" -eq $nth ]; then rm -f \"\$ak\" && $swap; fi" \
+      'fi' \
+      "exec '$(shim_real "$program")' \"\$@\"" >"/usr/local/bin/$program"
+    chmod 0755 "/usr/local/bin/$program"
+  done
+}
+
+# installs a mktemp shim that, for the temporary .sshcommand of create, leaves a FIFO at the new name
+install_mktemp_shim() {
+  local real
+  prepare_shim mktemp
+  real="$(shim_real mktemp)"
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' \
+    "target='/home/${TEST_USER}/.sshcommand.XXXXXX' uid='$(id -u "$TEST_USER")' real='$real'" \
+    'last=""' \
+    'for arg do last="$arg"; done' \
+    'if [ "$(id -u)" = "$uid" ] && [ "$last" = "$target" ]; then' \
+    '  tmp="$("$real" "$@")" && rm -f "$tmp" && mkfifo "$tmp" && printf "%s\n" "$tmp"' \
+    '  exit' \
+    'fi' \
+    'exec "$real" "$@"' >/usr/local/bin/mktemp
+  chmod 0755 /usr/local/bin/mktemp
+}
+
+# succeeds when a process of the test user runs
+user_process_running() {
+  local dir uid
+  uid="$(id -u "$TEST_USER")"
+  for dir in /proc/[0-9]*; do
+    if [[ "$(stat -c %u "$dir" 2>/dev/null)" == "$uid" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# prints the pid and start time of every zombie whose parent is init, one per line
+orphaned_zombies() {
+  local dir fields ppid start state
+  for dir in /proc/[0-9]*; do
+    fields="$(sed 's/.*) //' "$dir/stat" 2>/dev/null)" || continue
+    read -r state ppid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ start _ <<<"$fields"
+    if [[ "$state" == Z ]] && [[ "$ppid" == 1 ]]; then
+      echo "${dir#/proc/} $start"
+    fi
+  done
+}
+
+# records the orphaned zombies there are before the operation, which nothing_left_behind does not count
+record_zombies() {
+  ZOMBIES_BEFORE="$(orphaned_zombies)"
+}
+
+# succeeds when no process of the test user, no watcher of fn-run-detached and no orphaned zombie that init has not reaped yet is left, other than the zombies record_zombies found
+nothing_left_behind() {
+  local dir uid zombie
+  while read -r zombie; do
+    if [[ -n "$zombie" ]] && ! grep -qxF -- "$zombie" <<<"$ZOMBIES_BEFORE"; then
+      return 1
+    fi
+  done <<<"$(orphaned_zombies)"
+  uid="$(id -u "$TEST_USER")"
+  for dir in /proc/[0-9]*; do
+    if [[ "$(stat -c %u "$dir" 2>/dev/null)" == "$uid" ]]; then
+      return 1
+    fi
+    if [[ "$(tr '\0' ' ' <"$dir/cmdline" 2>/dev/null)" == *"kill -KILL 0"* ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+@test "(core) fn-run-as-user (a command that does not finish is stopped at the limit)" {
+  record_zombies
+  local fn
+  make_scratch_dir
+  runuser -u "$TEST_USER" -- mkfifo "$SCRATCH_DIR/fifo"
+  # with runuser the user's processes are in the process group that is killed; util-linux su moves them to a session of their own, which teardown ends
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    # the FIFO is opened by a grandchild, which keeps the pipes of the output open
+    # shellcheck disable=SC2016
+    SSHCOMMAND_AS_USER_TIMEOUT=2 setsid bash -c 'source /usr/local/bin/sshcommand && "$1" "$2" sh -c "cat \"\$1\"; echo after" sh "$3"' _ "$fn" "$TEST_USER" "$SCRATCH_DIR/fifo" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
+    BACKGROUND_PID=$!
+    wait_until process_group_gone "$BACKGROUND_PID"
+    LIMITED_STATUS=0
+    wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+    echo "$fn: status $LIMITED_STATUS, stdout: $(cat "$SCRATCH_DIR/stdout"), stderr: $(cat "$SCRATCH_DIR/stderr")"
+    assert_equal 137 "$LIMITED_STATUS"
+    assert_equal "" "$(cat "$SCRATCH_DIR/stdout")"
+    assert_equal "$(timeout_line)" "$(cat "$SCRATCH_DIR/stderr")"
+    if [[ "$fn" == fn-run-as-user ]]; then
+      wait_until nothing_left_behind
+    fi
+  done
+}
+
+@test "(core) sshcommand acl-add (a FIFO at authorized_keys stops the duplicate check at the limit)" {
+  record_zombies
+  fifo_authorized_keys
+  run_limited 2 acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+  wait_until nothing_left_behind
+}
+
+@test "(core) sshcommand acl-add (a FIFO at authorized_keys stops the append at the limit)" {
+  fifo_authorized_keys
+  SSHCOMMAND_CHECK_DUPLICATE_NAME=false SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT=false run_limited 2 acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand acl-remove (a FIFO at authorized_keys stops the rewrite at the limit)" {
+  fifo_authorized_keys
+  run_limited 2 acl-remove "$TEST_USER" user1
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand list (authorized_keys swapped for a FIFO after the checks stops at the limit)" {
+  add_named_key good key_good
+  install_swap_shim 1 fifo
+  run_limited 2 list "$TEST_USER"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "" "$(cat "$SCRATCH_DIR/stdout")"
+  assert_equal "$(timeout_line)"$'\n'"$(list_read_error)" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (authorized_keys swapped for a FIFO after a check stops at the limit)" {
+  local nth
+  create_test_key key_good
+  # read 1 is the scan, read 2 the check after the rewrite
+  for nth in 1 2; do
+    rm -f "/home/${TEST_USER}/.ssh/authorized_keys"
+    run sshcommand acl-add "$TEST_USER" good "${TEST_KEY_DIR}/key_good.pub"
+    assert_success
+    install_swap_shim "$nth" fifo
+    run_limited 2 acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_good)"
+    assert_equal 1 "$LIMITED_STATUS"
+    assert_equal "$(timeout_line)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+    rm -rf "$SCRATCH_DIR"
+    SCRATCH_DIR=""
+  done
+}
+
+@test "(core) sshcommand create (a FIFO at the temporary .sshcommand stops the write at the limit)" {
+  install_mktemp_shim
+  run_limited 2 create "$TEST_USER" ls
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"Unable to write /home/${TEST_USER}/.sshcommand as ${TEST_USER} (see the error above); if it is a permission error, make sure ${TEST_USER} has write and search permission on /home/${TEST_USER} (the directory it points at, if it is a symlink), since .sshcommand is replaced by a new file" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand acl-add (a link to a device that never ends fails the duplicate check at once)" {
+  local device
+  for device in /dev/zero /dev/urandom; do
+    rm -f "/home/${TEST_USER}/.ssh/authorized_keys"
+    ln -s "$device" "/home/${TEST_USER}/.ssh/authorized_keys"
+    run_limited 60 acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+    assert_equal 1 "$LIMITED_STATUS"
+    assert_equal "$(size_error)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+  done
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (authorized_keys swapped for a link to /dev/zero after a check fails at once)" {
+  local nth
+  create_test_key key_good
+  # read 1 is the scan, read 2 the check after the rewrite
+  for nth in 1 2; do
+    rm -f "/home/${TEST_USER}/.ssh/authorized_keys"
+    run sshcommand acl-add "$TEST_USER" good "${TEST_KEY_DIR}/key_good.pub"
+    assert_success
+    install_swap_shim "$nth" zero
+    run_limited 60 acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_good)"
+    assert_equal 1 "$LIMITED_STATUS"
+    assert_equal "$(size_error)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+    rm -rf "$SCRATCH_DIR"
+    SCRATCH_DIR=""
+  done
+}
+
+# writes authorized_keys as the line of key_good followed by a comment line that pads the file to $1 bytes
+pad_authorized_keys() {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line
+  line="$(managed_line "$(sha256_of key_good)" good key_good)"
+  {
+    printf '%s\n#' "$line"
+    head -c "$(($1 - ${#line} - 3))" /dev/zero | tr '\0' x
+    echo
+  } >"$authorized_keys"
+  assert_equal "$1" "$(stat -c %s "$authorized_keys")"
+}
+
+@test "(core) sshcommand acl-add and acl-remove-by-fingerprint (read at most 16 MiB)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" size
+  create_test_key key_good
+  create_test_key key_new
+
+  # a file of exactly the limit is read completely
+  pad_authorized_keys 16777216
+  run_limited 60 acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_equal 0 "$LIMITED_STATUS"
+  pad_authorized_keys 16777216
+  run_limited 60 acl-add "$TEST_USER" good "${TEST_KEY_DIR}/key_good.pub"
+  assert_equal "Duplicate ssh key name" "$(cat "$SCRATCH_DIR/stderr")"
+  run_limited 60 acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_good)"
+  assert_equal 0 "$LIMITED_STATUS"
+
+  # one byte more, or a sparse file whose NUL bytes the shell drops, is refused without a change
+  for size in 16777217 sparse; do
+    if [[ "$size" == sparse ]]; then
+      pad_authorized_keys 16777216
+      truncate -s 64G "$authorized_keys"
+    else
+      pad_authorized_keys "$size"
+    fi
+    if [[ "$size" != sparse ]]; then
+      cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+    fi
+    run_limited 60 acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+    assert_equal 1 "$LIMITED_STATUS"
+    assert_equal "$(size_error)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+    run_limited 60 acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_good)"
+    assert_equal 1 "$LIMITED_STATUS"
+    assert_equal "$(size_error)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+    if [[ "$size" != sparse ]]; then
+      cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+    fi
+  done
+  rm -f "$authorized_keys"
+}
+
+@test "(core) sshcommand acl-add (a read that fails part-way stops the duplicate check)" {
+  mkdir -p "$LINKED_DIR"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nfor arg do file="$arg"; done\n/usr/bin/head -c 20 -- "$file"\necho "head: read error" >&2\nexit 1\n' >"$LINKED_DIR/head"
+  chmod 0755 "$LINKED_DIR/head"
+  add_named_key user1 key_first
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  # fn-run-as-user runs the commands with a head that copies part of the file and then fails
+  run bash -c "source /usr/local/bin/sshcommand && fn-run-as-user() { shift; PATH=\"$LINKED_DIR:\$PATH\" \"\$@\"; } && sshcommand-acl-add $TEST_USER user2 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_failure
+  assert_line "head: read error"
+  assert_line "$(authorized_keys_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand (refuses an SSHCOMMAND_AS_USER_TIMEOUT that is not a whole number of seconds from 1 to 999999)" {
+  local value
+  cp "/home/${TEST_USER}/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  for value in 0 08 010 -1 1.5 abc 1000000 " 60" "60 " $'60\n' 1e3; do
+    run env SSHCOMMAND_AS_USER_TIMEOUT="$value" sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+    echo "value [$value]: status $status, output: $output"
+    assert_failure "Invalid SSHCOMMAND_AS_USER_TIMEOUT: it must be a whole number of seconds from 1 to 999999"
+    cmp "$TEST_KEY_DIR/expected_keys" "/home/${TEST_USER}/.ssh/authorized_keys" || flunk "authorized_keys changed with [$value]"
+  done
+  # an empty value means the default, as for the other settings
+  for value in "" 60 999999; do
+    run env SSHCOMMAND_AS_USER_TIMEOUT="$value" sshcommand acl-add "$TEST_USER" "user-$value" "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+    echo "value [$value]: status $status, output: $output"
+    assert_success "$(fingerprint_of "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub")"
+    run sshcommand acl-remove "$TEST_USER" "user-$value"
+    assert_success
+  done
+}
+
+@test "(core) sshcommand (commands that finish leave no process behind)" {
+  record_zombies
+  # baseline: passes on main too
+  add_named_key good key_good
+  wait_until nothing_left_behind
+  run sshcommand list "$TEST_USER"
+  assert_success
+  wait_until nothing_left_behind
+  run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_good)"
+  assert_success
+  wait_until nothing_left_behind
+}
+
+@test "(core) sshcommand acl-add (killing sshcommand during a hang ends the capture of its output)" {
+  record_zombies
+  # on main the capture ends too, as the readers of the output are in sshcommand's process group, but the user's blocked read is left behind, which the last check finds
+  make_scratch_dir
+  fifo_authorized_keys
+  # the capture ends when every process holding its pipe is gone; sshcommand runs in a session of its own, whose id it writes first, and the default limit applies
+  # shellcheck disable=SC2016
+  setsid bash -c 'out="$(bash -c "echo \$\$ >\"\$1/pid\"; exec setsid sshcommand acl-add \"\$2\" user1 \"\$3\"" _ "$1" "$2" "$3" 2>&1)"; echo done >"$1/done"' _ "$SCRATCH_DIR" "$TEST_USER" "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" </dev/null >/dev/null 2>&1 3>&- &
+  BACKGROUND_PID=$!
+  # any process of the user, as main blocks in grep and this version in head
+  wait_until user_process_running
+  wait_until test -s "$SCRATCH_DIR/pid"
+  kill -KILL -- "-$(cat "$SCRATCH_DIR/pid")"
+  wait_until test -s "$SCRATCH_DIR/done"
+  wait_until nothing_left_behind
+}
+
+@test "(core) sshcommand acl-add (a closed stderr does not stop the limit)" {
+  record_zombies
+  make_scratch_dir
+  fifo_authorized_keys
+  SSHCOMMAND_AS_USER_TIMEOUT=2 setsid sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" >"$SCRATCH_DIR/stdout" 2>&- </dev/null 3>&- &
+  BACKGROUND_PID=$!
+  wait_until process_group_gone "$BACKGROUND_PID"
+  LIMITED_STATUS=0
+  wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "" "$(cat "$SCRATCH_DIR/stdout")"
+  wait_until nothing_left_behind
+}
+
+@test "(core) sshcommand acl-add (job control in root's environment keeps the status and the limit)" {
+  record_zombies
+  # baseline: the status passes on main too; SHELLOPTS in the environment turns on job control in the bash that runs sshcommand, which bash turns off again in the subshell of fn-run-detached
+  run env SHELLOPTS=monitor bash -c 'source /usr/local/bin/sshcommand && fn-run-as-user "$1" sh -c "echo out; exit 3"' _ "$TEST_USER"
+  echo "status $status, output: $output"
+  assert_equal 3 "$status"
+  assert_output "out"
+
+  make_scratch_dir
+  fifo_authorized_keys
+  env SHELLOPTS=monitor SSHCOMMAND_AS_USER_TIMEOUT=2 setsid sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
+  BACKGROUND_PID=$!
+  wait_until process_group_gone "$BACKGROUND_PID"
+  LIMITED_STATUS=0
+  wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+  echo "status $LIMITED_STATUS, stderr: $(cat "$SCRATCH_DIR/stderr")"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+  wait_until nothing_left_behind
+}
+
+# runs the sshcommand function $1 with the arguments after it, sourced with runuser hidden so commands run as the user through su, in the background with a limit of 2 s; waits like run_limited
+run_limited_su() {
+  if [[ -z "$SCRATCH_DIR" ]]; then
+    make_scratch_dir
+  fi
+  # shellcheck disable=SC2016
+  SSHCOMMAND_AS_USER_TIMEOUT=2 setsid bash -c 'source /usr/local/bin/sshcommand && fn-find-runuser() { return 1; } && "$@"' _ "$@" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
+  BACKGROUND_PID=$!
+  wait_until process_group_gone "$BACKGROUND_PID"
+  LIMITED_STATUS=0
+  wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+  echo "$1: status $LIMITED_STATUS, stderr: $(cut -c1-300 "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand create and acl-add (input that a command stopped on the su path never read does not hold root)" {
+  local big
+  # more than a pipe holds, so root's writer blocks until its reader goes away; util-linux su keeps the user's processes alive after the limit
+  big="$(head -c 100000 /dev/zero | tr '\0' x)"
+
+  install_mktemp_shim
+  run_limited_su sshcommand-create "$TEST_USER" "echo $big"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"Unable to write /home/${TEST_USER}/.sshcommand as ${TEST_USER} (see the error above); if it is a permission error, make sure ${TEST_USER} has write and search permission on /home/${TEST_USER} (the directory it points at, if it is a symlink), since .sshcommand is replaced by a new file" "$(cat "$SCRATCH_DIR/stderr")"
+
+  # a key line with a long comment, appended by tee, which blocks opening the FIFO without reading its input
+  printf '%s %s\n' "$(cut -d ' ' -f 1,2 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub")" "$big" >"$TEST_KEY_DIR/long_comment.pub"
+  fifo_authorized_keys
+  SSHCOMMAND_CHECK_DUPLICATE_NAME=false SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT=false run_limited_su sshcommand-acl-add "$TEST_USER" user1 "$TEST_KEY_DIR/long_comment.pub"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"$(authorized_keys_error)" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) fn-read-bounded-script (a temporary file that cannot be opened is removed and the shell goes on)" {
+  make_scratch_dir
+  mkdir -p "$LINKED_DIR"
+  # mktemp leaves a symlink into a missing directory, so opening the temporary file fails
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nln -s "$TMPDIR/missing/file" "$TMPDIR/tmp.test" && echo "$TMPDIR/tmp.test"\n' >"$LINKED_DIR/mktemp"
+  chmod 0755 "$LINKED_DIR/mktemp"
+  # the script starts on a new line, as the command substitution drops the last newline of the function
+  local script=$'\n''read_bounded "$1"; echo "status $?"'
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && PATH="$4:$PATH" TMPDIR="$1" sh -c "$(fn-read-bounded-script)$2" sh "$3"' _ "$SCRATCH_DIR" "$script" /etc/hostname "$LINKED_DIR"
+  echo "status $status, output: $output, left: $(ls -A "$SCRATCH_DIR")"
+  assert_line "status 1"
+  assert_equal "" "$(ls -A "$SCRATCH_DIR")"
+}
+
+@test "(core) fn-read-bounded-script (nothing is copied when the temporary name cannot be removed)" {
+  local file
+  add_named_key good key_good
+  make_scratch_dir
+  mkdir -p "$LINKED_DIR"
+  printf '#!/bin/sh\nexit 1\n' >"$LINKED_DIR/rm"
+  chmod 0755 "$LINKED_DIR/rm"
+  local script=$'\n''read_bounded "$1"; echo "status $?"'
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && PATH="$4:$PATH" TMPDIR="$1" sh -c "$(fn-read-bounded-script)$2" sh "$3"' _ "$SCRATCH_DIR" "$script" "/home/${TEST_USER}/.ssh/authorized_keys" "$LINKED_DIR"
+  echo "status $status, output: $output, left: $(ls -A "$SCRATCH_DIR")"
+  assert_output "status 1"
+  for file in "$SCRATCH_DIR"/*; do
+    assert_equal 0 "$(stat -c %s "$file")"
+  done
+}
+
+# runs sshcommand like run_limited with the limit $1, started by perl with TERM ignored, as a service that ignores TERM would start it; an ignored signal stays ignored in every process it starts
+run_term_ignored() {
+  local limit="$1"
+  shift
+  if [[ -z "$SCRATCH_DIR" ]]; then
+    make_scratch_dir
+  fi
+  # shellcheck disable=SC2016
+  SSHCOMMAND_AS_USER_TIMEOUT="$limit" setsid perl -e '$SIG{TERM} = "IGNORE"; exec @ARGV or die "exec: $!\n"' sshcommand "$@" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
+  BACKGROUND_PID=$!
+  wait_until process_group_gone "$BACKGROUND_PID"
+  LIMITED_STATUS=0
+  wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+  echo "sshcommand $*: status $LIMITED_STATUS, stdout: $(cat "$SCRATCH_DIR/stdout"), stderr: $(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand acl-add and list (commands finish when sshcommand starts with TERM ignored)" {
+  record_zombies
+  create_test_key key_new
+  # the limit is 30 s and run_term_ignored waits at most 10 s, so a command that only ends at the limit fails the wait
+  run_term_ignored 30 acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_equal 0 "$LIMITED_STATUS"
+  assert_equal "$(fingerprint_of "${TEST_KEY_DIR}/key_new.pub")" "$(cat "$SCRATCH_DIR/stdout")"
+  run_term_ignored 30 list "$TEST_USER"
+  assert_equal 0 "$LIMITED_STATUS"
+  assert_equal "$(list_text_line "$(sha256_of key_new)" new "$DEFAULT_ALLOWED_KEYS")" "$(cat "$SCRATCH_DIR/stdout")"
+  wait_until nothing_left_behind
+}
+
+# installs a cat shim that, run by root without arguments into a removed file as fn-run-detached copies the input, copies the first 10 bytes and fails, as on a full disk;
+# an empty input, as for the steps that get none, is copied as usual
+install_partial_copy_shim() {
+  prepare_shim cat
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' \
+    "real='$(shim_real cat)'" \
+    'if [ "$(id -u)" = 0 ] && [ "$#" -eq 0 ]; then' \
+    '  case "$(readlink "/proc/$$/fd/1")" in' \
+    '    *" (deleted)")' \
+    '      data="$(head -c 10)"' \
+    '      if [ -n "$data" ]; then' \
+    '        printf "%s" "$data"' \
+    '        echo "cat: write error: No space left on device" >&2' \
+    '        exit 1' \
+    '      fi' \
+    '      ;;' \
+    '  esac' \
+    'fi' \
+    'exec "$real" "$@"' >/usr/local/bin/cat
+  chmod 0755 /usr/local/bin/cat
+}
+
+# installs a mktemp shim that fails when root asks for the temporary file for the input of a command, as in a /tmp root cannot write to
+install_failing_input_mktemp_shim() {
+  prepare_shim mktemp
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' \
+    "real='$(shim_real mktemp)'" \
+    'if [ "$(id -u)" = 0 ] && [ "$*" = /tmp/sshcommand-input.XXXXXX ]; then' \
+    '  echo "mktemp: failed to create file via template /tmp/sshcommand-input.XXXXXX: Permission denied" >&2' \
+    '  exit 1' \
+    'fi' \
+    'exec "$real" "$@"' >/usr/local/bin/mktemp
+  chmod 0755 /usr/local/bin/mktemp
+}
+
+@test "(core) sshcommand create and acl-add (input root cannot store in full changes no file of the user)" {
+  local home="/home/${TEST_USER}" line mode
+  add_named_key good key_good
+  create_test_key key_new
+  cp "$home/.ssh/authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  cp "$home/.sshcommand" "$TEST_KEY_DIR/expected_command"
+  ls -A "$home" >"$TEST_KEY_DIR/expected_home"
+  # a copy that stops part-way, as on a full disk, then a temporary file root cannot create; the shims stay until teardown, and the second fails before the first runs
+  for mode in full unwritable; do
+    if [[ "$mode" == full ]]; then
+      install_partial_copy_shim
+      line="Unable to run a command as ${TEST_USER}: unable to store its input in a temporary file"
+    else
+      install_failing_input_mktemp_shim
+      line="Unable to run a command as ${TEST_USER}: unable to create a temporary file for its input"
+    fi
+    run sshcommand create "$TEST_USER" "echo changed"
+    echo "create, $mode: status $status, output: $output"
+    assert_failure
+    assert_line "$line"
+    run sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+    echo "acl-add, $mode: status $status, output: $output"
+    assert_failure
+    assert_line "$line"
+    cmp "$TEST_KEY_DIR/expected_command" "$home/.sshcommand" || flunk ".sshcommand changed, $mode"
+    cmp "$TEST_KEY_DIR/expected_keys" "$home/.ssh/authorized_keys" || flunk "authorized_keys changed, $mode"
+    assert_equal "$(cat "$TEST_KEY_DIR/expected_home")" "$(ls -A "$home")"
+  done
+}
+
+@test "(core) fn-run-as-user (a process of the user that ignores TERM is not left in the process group)" {
+  record_zombies
+  # the background process keeps none of the pipes of the output, so the command ends at once and leaves it behind in the group
+  # shellcheck disable=SC2016
+  run bash -c 'source /usr/local/bin/sshcommand && fn-run-as-user "$1" sh -c "(trap \"\" TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo done"' _ "$TEST_USER"
+  echo "status $status, output: $output"
+  assert_success "done"
+  wait_until nothing_left_behind
+}
+
+@test "(core) sshcommand acl-add and list (noclobber from SHELLOPTS in root's environment changes nothing)" {
+  create_test_key key_new
+  run env SHELLOPTS=noclobber sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  echo "acl-add: status $status, output: $output"
+  assert_success "$(fingerprint_of "${TEST_KEY_DIR}/key_new.pub")"
+  run env SHELLOPTS=noclobber sshcommand list "$TEST_USER"
+  echo "list: status $status, output: $output"
+  assert_success "$(list_text_line "$(sha256_of key_new)" new "$DEFAULT_ALLOWED_KEYS")"
 }
