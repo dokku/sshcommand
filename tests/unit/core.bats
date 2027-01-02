@@ -922,6 +922,22 @@ EOF
   echo "status: $status"
   assert_success
   assert_output "ok"
+
+  # the command holds no descriptor above 2, also none that fn-run-detached or its supervisor opened;
+  # each probe runs in a subshell, since sh ends at a failed redirection of :, and the loop must reach its end
+  make_scratch_dir
+  # shellcheck disable=SC2016
+  printf '%s\n' 'for fd in 3 4 5 6 7 8 9; do' \
+    '  if ( : >&"$fd" ) 2>/dev/null; then echo "fd $fd open"; exit 1; fi' \
+    'done' \
+    'echo checked' >"$SCRATCH_DIR/probe.sh"
+  chmod 0755 "$SCRATCH_DIR/probe.sh"
+  local fn
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    run bash -c "source /usr/local/bin/sshcommand && exec 9<$TARGET_DIR/config && $fn $TEST_USER sh $SCRATCH_DIR/probe.sh"
+    echo "$fn: status $status, output: $output"
+    assert_success "checked"
+  done
 }
 
 # the PATH and locale fn-run-detached gives every command it runs as the user
@@ -4291,6 +4307,137 @@ nothing_left_behind() {
     if [[ "$fn" == fn-run-as-user ]]; then
       wait_until nothing_left_behind
     fi
+  done
+}
+
+# prints the pids of the children of the process $1, one per line
+child_pids() {
+  local fields ppid stat
+  for stat in /proc/[0-9]*/stat; do
+    fields="$(sed 's/.*) //' "$stat" 2>/dev/null)" || continue
+    read -r _ ppid _ <<<"$fields"
+    if [[ "$ppid" == "$1" ]]; then
+      stat="${stat#/proc/}"
+      echo "${stat%/stat}"
+    fi
+  done
+}
+
+# prints the pid $1 and the pids of all its descendants, one per line
+process_tree() {
+  local child
+  echo "$1"
+  for child in $(child_pids "$1"); do
+    process_tree "$child"
+  done
+}
+
+# succeeds when the process $1 is one of the shells of the supervisor of fn-run-detached
+supervisor_shell() {
+  [[ "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" == *"kill -KILL 0"* ]]
+}
+
+# sets SUPERVISOR_PID to the supervisor of fn-run-detached under BACKGROUND_PID and WATCHER_PID to its only watcher,
+# and succeeds once the command wrote $1 to stdout and $2 to stderr and both readers of its output run
+find_supervisor_ready() {
+  local pid watchers=() readers=0
+  SUPERVISOR_PID=""
+  WATCHER_PID=""
+  for pid in $(process_tree "$BACKGROUND_PID"); do
+    if supervisor_shell "$pid" && ! supervisor_shell "$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null)"; then
+      SUPERVISOR_PID="$pid"
+    fi
+  done
+  [[ -n "$SUPERVISOR_PID" ]] || return 1
+  for pid in $(child_pids "$SUPERVISOR_PID"); do
+    if supervisor_shell "$pid" && [[ "$(readlink "/proc/$pid/fd/1")" == /dev/null ]]; then
+      watchers+=("$pid")
+    fi
+  done
+  for pid in $(process_tree "$SUPERVISOR_PID"); do
+    if [[ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" == "cat " ]]; then
+      readers=$((readers + 1))
+    fi
+  done
+  [[ "${#watchers[@]}" -eq 1 ]] && [[ "$readers" -eq 2 ]] || return 1
+  WATCHER_PID="${watchers[0]}"
+  [[ "$(cat "$SCRATCH_DIR/stdout")" == "$1" ]] && [[ "$(cat "$SCRATCH_DIR/stderr")" == "$2" ]]
+}
+
+# prints, for each process of the supervisor SUPERVISOR_PID that holds a descriptor $1 open, its pid, whether it is a supervisor shell and the descriptor
+descriptor_holders() {
+  local fd pid
+  for pid in $(process_tree "$SUPERVISOR_PID"); do
+    for fd in "/proc/$pid/fd/"*; do
+      if [[ "${fd##*/}" == "$1" ]]; then
+        if supervisor_shell "$pid"; then
+          echo "$pid shell"
+        else
+          echo "$pid $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+        fi
+      fi
+    done
+  done
+}
+
+@test "(core) fn-run-as-user (a notice of the shell that supervises the command never reaches stderr)" {
+  local fn holder holders supervisor_stderr
+  make_scratch_dir
+  # shellcheck disable=SC2016
+  printf '%s\n' 'echo out' 'echo err >&2' 'i=0' \
+    'while [ ! -e "$1" ]; do' \
+    '  i=$((i + 1))' \
+    '  if [ "$i" -gt 300 ]; then echo expired; exit 1; fi' \
+    '  sleep 0.1' \
+    'done' \
+    'echo done' >"$SCRATCH_DIR/wait-flag.sh"
+  chmod 0755 "$SCRATCH_DIR/wait-flag.sh"
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    rm -f "$SCRATCH_DIR/flag"
+    # shellcheck disable=SC2016
+    setsid bash -c 'source /usr/local/bin/sshcommand && "$1" "$2" sh "$3" "$4"' _ "$fn" "$TEST_USER" "$SCRATCH_DIR/wait-flag.sh" "$SCRATCH_DIR/flag" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
+    BACKGROUND_PID=$!
+    wait_until find_supervisor_ready out err
+    echo "$fn: supervisor $SUPERVISOR_PID, watcher $WATCHER_PID"
+    # the descriptors are checked after the output, so a notice on stderr is the first failure reported
+    supervisor_stderr="$(readlink "/proc/$SUPERVISOR_PID/fd/2")"
+    holders="$(descriptor_holders 6)"
+    # the watcher ends and the supervisor reaps it before it ends the watcher itself, as when it is reaped between the kill and the wait of the supervisor
+    kill -KILL "$WATCHER_PID"
+    wait_until test ! -e "/proc/$WATCHER_PID"
+    touch "$SCRATCH_DIR/flag"
+    wait_until process_group_gone "$BACKGROUND_PID"
+    LIMITED_STATUS=0
+    wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
+    echo "$fn: status $LIMITED_STATUS, stdout: $(cat "$SCRATCH_DIR/stdout"), stderr: $(cat "$SCRATCH_DIR/stderr")"
+    assert_equal 0 "$LIMITED_STATUS"
+    assert_equal "out"$'\n'"done" "$(cat "$SCRATCH_DIR/stdout")"
+    assert_equal "err" "$(cat "$SCRATCH_DIR/stderr")"
+    assert_equal /dev/null "$supervisor_stderr"
+    # only the shells of the supervisor keep the stderr of the caller on fd 6, and the watcher does not
+    while read -r holder; do
+      echo "fd 6 held by: $holder"
+      [[ -z "$holder" ]] || [[ "$holder" == *" shell" ]] || flunk "a process other than a shell of the supervisor holds fd 6: $holder"
+      [[ "$holder" != "$WATCHER_PID "* ]] || flunk "the watcher holds fd 6"
+    done <<<"$holders"
+  done
+}
+
+@test "(core) fn-run-as-user (a reader of the output that fails still reports its error)" {
+  local fn
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    run bash -c "source /usr/local/bin/sshcommand && $fn $TEST_USER echo hello >/dev/full"
+    echo "$fn: status $status, output: $output"
+    assert_output "cat: write error: No space left on device"
+  done
+}
+
+@test "(core) fn-run-as-user (passes the output on when the caller closed stderr)" {
+  local fn
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    run bash -c "source /usr/local/bin/sshcommand && $fn $TEST_USER echo hello 2>&-"
+    echo "$fn: status $status, output: $output"
+    assert_success "hello"
   done
 }
 

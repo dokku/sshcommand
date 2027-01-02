@@ -195,6 +195,10 @@ fn-run-detached() (
   local l_alive_r l_alive_w l_bash="$BASH" l_fd l_input l_input_r l_input_w l_limit="${SSHCOMMAND_AS_USER_TIMEOUT:-600}" l_lock="${SSHCOMMAND_LOCK_FD:-}" l_mark="" l_mark_r l_mark_w l_pid l_status=0
   # shellcheck disable=SC2016
   local l_supervisor='
+    # the stderr of the caller is kept on fd 6 for the command and for the errors of the two readers of its output, and this shell and the subshells it starts write to /dev/null:
+    # bash prints a notice for a job killed by a signal, such as the watcher below, whenever it next waits for a command or reads a line of this script, so the notice never reaches the caller whatever the timing;
+    # when the caller closed its stderr, fd 6 is /dev/null, so the readers still start and the output still reaches the caller
+    exec 6>&2 2>/dev/null || exec 6>/dev/null 2>/dev/null
     limit="$1"
     shift
     # the watcher ends this whole process group when the limit passes or when the pipe on fd 4 ends because fn-run-detached is gone;
@@ -207,13 +211,13 @@ fn-run-detached() (
         printf "t\n" >&5
       fi
       kill -KILL 0
-    ) </dev/null >/dev/null 2>&1 &
+    ) </dev/null >/dev/null 2>&1 6>&- &
     watcher=$!
     exec 4<&-
     {
-      env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C "$@" 2>&1 1>&3 3>&- | cat >&2
+      env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C "$@" 2>&1 1>&3 3>&- 6>&- | cat >&6 2>&6 6>&-
       exit "${PIPESTATUS[0]}"
-    } 3>&1 5>&- | cat 5>&-
+    } 3>&1 5>&- | cat 5>&- 2>&6 6>&-
     status="${PIPESTATUS[0]}"
     # the command finished: the watcher is ended by pid with a signal that cannot be ignored, and reaped, so it is never left to an init that may never reap it;
     # any process of the user left in this group gets a TERM, ignored when sshcommand started with TERM ignored, and then a KILL, which also ends this shell,
