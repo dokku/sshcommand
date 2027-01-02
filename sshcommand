@@ -12,6 +12,8 @@ declare SSHCOMMAND_VERSION=""
 declare SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT=${SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT:="true"}
 declare SSHCOMMAND_CHECK_DUPLICATE_NAME=${SSHCOMMAND_CHECK_DUPLICATE_NAME:="true"}
 declare SSHCOMMAND_AS_USER_TIMEOUT=${SSHCOMMAND_AS_USER_TIMEOUT:="600"}
+# set by fn-lock-keys to the descriptor that holds the lock, never taken from the environment
+declare SSHCOMMAND_LOCK_FD=""
 
 cmd-help() {
   declare desc="Shows help information for a command"
@@ -190,7 +192,7 @@ fn-run-detached() (
   declare desc="Runs a command from / in a new session without a controlling terminal, with only a fixed PATH and the C locale in its environment, giving it a copy of the finite stdin in a file and passing its output through pipes, and ends its process group when it does not finish within SSHCOMMAND_AS_USER_TIMEOUT seconds; the first argument is the user it runs as, for the error"
   declare l_user="$1"
   shift
-  local l_alive_r l_alive_w l_bash="$BASH" l_fd l_input l_input_r l_input_w l_limit="${SSHCOMMAND_AS_USER_TIMEOUT:-600}" l_mark="" l_mark_r l_mark_w l_pid l_status=0
+  local l_alive_r l_alive_w l_bash="$BASH" l_fd l_input l_input_r l_input_w l_limit="${SSHCOMMAND_AS_USER_TIMEOUT:-600}" l_lock="${SSHCOMMAND_LOCK_FD:-}" l_mark="" l_mark_r l_mark_w l_pid l_status=0
   # shellcheck disable=SC2016
   local l_supervisor='
     limit="$1"
@@ -230,18 +232,25 @@ fn-run-detached() (
     exec </dev/null
   fi
 
-  # close every inherited file descriptor above 2 so the command cannot use files root opened
+  # close every inherited file descriptor above 2 so the command cannot use files root opened;
+  # the lock of fn-lock-keys stays open in this subshell until the command has ended, so a kill of sshcommand alone never frees it while the command still runs, and is closed for the command below
   if [[ -d /proc/self/fd ]]; then
     for l_fd in /proc/self/fd/*; do
       l_fd="${l_fd##*/}"
-      if [[ "$l_fd" =~ ^[0-9]+$ ]] && [[ "$l_fd" -gt 2 ]]; then
+      if [[ "$l_fd" =~ ^[0-9]+$ ]] && [[ "$l_fd" -gt 2 ]] && [ "$l_fd" != "$l_lock" ]; then
         exec {l_fd}<&-
       fi
     done
   else
     for ((l_fd = 3; l_fd < 256; l_fd++)); do
-      exec {l_fd}<&-
+      if [ "$l_fd" != "$l_lock" ]; then
+        exec {l_fd}<&-
+      fi
     done
+  fi
+  # without a lock, a descriptor on /dev/null stands in for it, so the command line below always has one to close
+  if [[ -z "$l_lock" ]]; then
+    exec {l_lock}</dev/null
   fi
 
   # the input is copied into a temporary file in /tmp only root can open, removed before the copy, and the command reads it from there:
@@ -277,7 +286,7 @@ fn-run-detached() (
   # stdout and stderr go through pipes so the command never holds the caller's terminal;
   # the environment is reset before the command switches users, so no process of the user ever holds root's variables, which the user could read in /proc;
   # bash turns job control off in this subshell even when SHELLOPTS=monitor turns it on for sshcommand, so setsid never leads a process group of its own, never forks, and $! is the new session
-  setsid env -i PATH="$PATH" "$l_bash" -c "$l_supervisor" bash "$l_limit" "$@" 0<&"$l_input_r" 4<&"$l_alive_r" 5>&"$l_mark_w" {l_input_r}<&- {l_alive_r}<&- {l_alive_w}>&- {l_mark_r}<&- {l_mark_w}>&- &
+  setsid env -i PATH="$PATH" "$l_bash" -c "$l_supervisor" bash "$l_limit" "$@" 0<&"$l_input_r" 4<&"$l_alive_r" 5>&"$l_mark_w" {l_input_r}<&- {l_alive_r}<&- {l_alive_w}>&- {l_mark_r}<&- {l_mark_w}>&- {l_lock}>&- &
   l_pid=$!
   exec {l_input_r}<&- {l_alive_r}<&- {l_mark_w}>&-
   # the notice bash prints for a killed background job is not shown
@@ -369,12 +378,12 @@ fn-authorized-keys-read() {
 }
 
 fn-read-bounded-script() {
-  declare desc="Prints the sh function read_bounded, which sets content to the file given as its argument, read once and only up to 16 MiB, or prints why and fails when the file cannot be read completely or is larger than 16 MiB"
+  declare desc="Prints the sh functions copy_bounded, which copies the file given as its argument once, only up to 16 MiB, into a temporary file without a name, leaves fd 9 reading the copy from its start and sets size, or prints why with the second argument and fails when the file cannot be read completely or is larger than 16 MiB, and read_bounded, which sets content to the file read that way"
   local l_max_bytes=16777216
 
   # shellcheck disable=SC2016
   printf '%s' '
-    read_bounded() {
+    copy_bounded() {
       # the file is copied once, at most one byte over the limit, into a temporary file whose name is removed before anything is copied, so a device or a huge file never fills memory,
       # and the size counts every byte, also the NUL bytes the shell drops from content
       tmp="$(mktemp)" || return 1
@@ -397,9 +406,12 @@ fn-read-bounded-script() {
         "" | *[!0-9]*) return 1 ;;
       esac
       if [ "$size" -gt '"$l_max_bytes"' ]; then
-        printf "%s is larger than 16 MiB ('"$l_max_bytes"' bytes), the most the checks of acl-add and acl-remove-by-fingerprint read; acl-remove still removes keys by name, or edit the file by hand\n" "$1" >&2
+        printf "%s is larger than 16 MiB ('"$l_max_bytes"' bytes), %s\n" "$1" "$2" >&2
         return 1
       fi
+    }
+    read_bounded() {
+      copy_bounded "$1" "the most the checks of acl-add and acl-remove-by-fingerprint read; acl-remove still removes keys by name, or edit the file by hand" || return 1
       content="$(cat <&9)" || return 1
       exec 9<&-
     }
@@ -939,11 +951,11 @@ fn-move-aside-error() {
 
 fn-forced-command() {
   declare desc="Prints the forced command text that follows the key name: statements that turn off pathname expansion and export FINGERPRINT and NAME, then the command substitution that outputs the user's .sshcommand, or false when it cannot be read or holds no command"
-  declare l_userhome="$1"
+  declare l_userhome="$1" l_action="${2:-add a key}"
   local l_path
 
   if [[ "$l_userhome" == *[\'\"\`\\]* ]] || [[ "$l_userhome" == *$'\n'* ]]; then
-    printf '%s\n' "Unable to add a key: the home directory $l_userhome contains a quote, backslash, backtick or newline" 1>&2
+    printf '%s\n' "Unable to $l_action: the home directory $l_userhome contains a quote, backslash, backtick or newline" 1>&2
     return 1
   fi
 
@@ -955,6 +967,192 @@ fn-forced-command() {
   # the words are counted on a command substitution because zsh does not split an unquoted variable
   # shellcheck disable=SC2016
   printf '%s' '`:`; set -o noglob; export FINGERPRINT NAME; `set -f; if c=$(cat '"$l_path"' 2>/dev/null) && set -- $(printf %s \"$c\") && [ $# -gt 0 ]; then printf %s \"$c\"; else echo false; fi`'
+}
+
+fn-lock-keys() {
+  declare desc="As root, takes the lock that keeps two sshcommand commands from changing the user's authorized_keys at the same time, waiting at most SSHCOMMAND_AS_USER_TIMEOUT seconds, and keeps it until sshcommand exits; a caller that is not root takes no lock"
+  declare l_user="$1"
+  local l_dir=/run/sshcommand l_deadline l_error="" l_fd l_file l_mkdir_error="" l_stat l_uid l_umask
+
+  # a caller that is not root runs every step as itself and cannot use a lock only root can open
+  if [[ "$EUID" -ne 0 ]]; then
+    return 0
+  fi
+  command -v flock >/dev/null || log-fail "Unable to change the keys of $l_user: flock is not installed; sshcommand needs it, from util-linux or busybox, to keep two commands from changing authorized_keys at the same time"
+  l_uid="$(id -u "$l_user")" || log-fail "Unable to find the uid of $l_user"
+
+  # a failed mkdir, as when another command creates the directory first, is ignored, and the checks below decide
+  if [[ ! -e "$l_dir" ]] && [[ ! -L "$l_dir" ]]; then
+    l_mkdir_error="$(mkdir -m 0700 -- "$l_dir" 2>&1)" || true
+  fi
+  if [[ ! -e "$l_dir" ]] && [[ ! -L "$l_dir" ]]; then
+    log-fail "Unable to change the keys of $l_user: $l_dir is missing and cannot be created${l_mkdir_error:+ ($l_mkdir_error)}; sshcommand keeps its locks there, so /run must be writable by root"
+  fi
+  # only root can open or even reach anything in the directory, so no user can hold, replace or plant a lock;
+  # flock locks a file opened only for reading, so a directory others may search would let any user open a lock file it can read and hold it
+  l_stat="$(stat -c '%u %a' -- "$l_dir")" || l_stat=""
+  if [[ -L "$l_dir" ]] || [[ ! -d "$l_dir" ]] || [[ ! "$l_stat" =~ ^0\ [0-7]*00$ ]]; then
+    log-fail "Unable to change the keys of $l_user: $l_dir must be a directory, not a symlink, owned by root and with no permission for group or others"
+  fi
+
+  # the uid names the lock, so no byte of the user name reaches a path;
+  # a new lock file is created with no permission for group or others
+  l_file="$l_dir/$l_uid.lock"
+  # only root can put something else there, but opening a FIFO would wait with no limit and a symlink would be followed
+  if [[ -L "$l_file" ]] || { [[ -e "$l_file" ]] && [[ ! -f "$l_file" ]]; }; then
+    log-fail "Unable to change the keys of $l_user: the lock file $l_file must be owned by root and have no permission for group or others; remove it, and sshcommand creates it again"
+  fi
+  l_umask="$(umask)"
+  umask 077
+  if ! { exec {l_fd}>>"$l_file"; } 2>/dev/null; then
+    umask "$l_umask"
+    log-fail "Unable to change the keys of $l_user: unable to open the lock file $l_file for writing, for example because /run is read-only; /run must be writable by root"
+  fi
+  umask "$l_umask"
+  # a lock file left from a time the directory could be searched, or made by hand, may be one a user can still open
+  l_stat="$(stat -L -c '%u %a' -- "/dev/fd/$l_fd")" || l_stat=""
+  if [[ ! "$l_stat" =~ ^0\ [0-7]*00$ ]]; then
+    log-fail "Unable to change the keys of $l_user: the lock file $l_file must be owned by root and have no permission for group or others; remove it, and sshcommand creates it again"
+  fi
+  # busybox flock has no time limit of its own, so the lock is tried every fifth of a second
+  l_deadline=$((SECONDS + SSHCOMMAND_AS_USER_TIMEOUT))
+  until l_error="$(flock -n "$l_fd" 2>&1)"; do
+    if [[ "$SECONDS" -ge "$l_deadline" ]]; then
+      log-fail "Unable to change the keys of $l_user: another sshcommand command held the lock $l_file for $SSHCOMMAND_AS_USER_TIMEOUT seconds, the limit SSHCOMMAND_AS_USER_TIMEOUT sets; try again${l_error:+ (flock: $l_error)}"
+    fi
+    sleep 0.2
+  done
+  # fn-run-detached keeps this descriptor open until the command it runs has ended, and closes it for that command
+  SSHCOMMAND_LOCK_FD="$l_fd"
+}
+
+fn-escape-sed-replacement() {
+  declare desc="Prints the value with a backslash before each backslash, ampersand and the sed delimiter, for the replacement of an s command, or fails when it contains a newline"
+  declare l_value="$1" l_delimiter="$2"
+  local LC_ALL=C
+  local l_char l_index l_escaped=""
+
+  if [[ "$l_value" == *$'\n'* ]]; then
+    return 1
+  fi
+  for ((l_index = 0; l_index < ${#l_value}; l_index++)); do
+    l_char="${l_value:l_index:1}"
+    if [ "$l_char" = \\ ] || [ "$l_char" = \& ] || [ "$l_char" = "$l_delimiter" ]; then
+      l_escaped+="\\"
+    fi
+    l_escaped+="$l_char"
+  done
+  printf '%s' "$l_escaped"
+}
+
+fn-home-equal-pattern() {
+  declare desc="Prints the basic regular expression matching a path that, without its . components and its repeated and trailing slashes, is the home directory as fn-user-home prints it, escaping the sed delimiter"
+  declare l_home="$1" l_delimiter="$2"
+  local l_part l_parts l_pattern=""
+
+  IFS=/ read -r -a l_parts <<<"$l_home"
+  for l_part in "${l_parts[@]}"; do
+    if [[ -z "$l_part" ]]; then
+      continue
+    fi
+    l_pattern+="/\\(\\.\\{0,1\\}/\\)*$(fn-escape-bre "$l_part" "$l_delimiter")" || return 1
+  done
+  printf '%s' "$l_pattern\\(/\\.\\{0,1\\}\\)*"
+}
+
+fn-migrate-script() {
+  declare desc="Prints a sed script of acl-migrate for the home directory: classify, which prints the number and then the code of each line it reports or rewrites, or rewrite, which rewrites the lines in the forms older versions wrote to the forced command acl-add writes"
+  declare l_kind="$1" l_home="$2"
+  local d=$'\001' l_blank=$' \t' l_any_name l_any_quoted l_c_after l_c_before l_classify="" l_current l_current_after l_current_before l_d_after l_d_before l_fingerprint l_form l_forms="C B A" l_home_any l_home_current l_home_literal l_home_quoted l_legacy_name l_placeholder=@SSHCOMMAND_HOME@ l_quote l_quoted_name l_rewrite="" l_start l_tail
+  local -A l_after l_before l_home_any_of l_name_pattern
+
+  # the delimiter of every regex and s command is the byte 0x01, which no pattern below holds and fn-escape-bre escapes in the fixed text
+  l_current="$(fn-forced-command "$l_home")" || return 1
+  l_current_before="$(fn-forced-command "$l_placeholder")" || return 1
+  l_current_after="${l_current_before#*"$l_placeholder"}"
+  l_current_before="${l_current_before%%"$l_placeholder"*}"
+
+  # the fingerprint as ssh-keygen prints it, in its SHA256, MD5: or bare MD5 form
+  l_fingerprint='\([A-Za-z0-9+/:=][A-Za-z0-9+/:=]*\)'
+  # a quoted name fn-name-refused accepts, or any quoted name; an unquoted name of bytes that bash, dash, ash and zsh read literally after NAME=, or any
+  l_quote="$(fn-escape-bre '\"' "$d")"
+  l_quoted_name="$l_quote"'\([^"$`\\[:cntrl:]]*\)'"$l_quote"
+  l_any_quoted="$l_quote"'\(.*\)'"$l_quote"
+  l_legacy_name='\([A-Za-z0-9._@:%+,/-]*\)'
+  l_any_name='\(.*\)'
+  # a stored home that is the current one once normalized, an absolute path of bytes the login shell reads literally, or any home without a quote, backslash, backtick or control byte
+  l_home_current="$(fn-home-equal-pattern "$l_home" "$d")" || return 1
+  l_home_literal='\(/[A-Za-z0-9._/@:+,-]*\)'
+  l_home_any='[^"`\\[:cntrl:]]*'
+  l_home_quoted="[^'\"\`\\\\[:cntrl:]]*"
+
+  l_start="^$(fn-escape-bre 'command="FINGERPRINT=' "$d")$l_fingerprint$(fn-escape-bre ' NAME=' "$d")"
+  # shellcheck disable=SC2016
+  l_tail="$(fn-escape-bre ' $SSH_ORIGINAL_COMMAND"' "$d")"
+
+  # the forms older versions wrote, kept exactly as they were; when the forced command acl-add writes changes, the form it replaces is added here
+  # A, before 0.2.0: the name unquoted, then cat of the home; B, 0.2.0 to 0.20.2: the name quoted; C, #321: the forced command that fails closed, without turning off pathname expansion
+  # shellcheck disable=SC2016
+  l_before[A]="$(fn-escape-bre ' `cat ' "$d")"
+  # shellcheck disable=SC2016
+  l_after[A]="$(fn-escape-bre '/.sshcommand`' "$d")"
+  l_name_pattern[A]="$l_legacy_name"
+  l_home_any_of[A]="$l_home_any"
+  l_before[B]="${l_before[A]}"
+  l_after[B]="${l_after[A]}"
+  l_name_pattern[B]="$l_quoted_name"
+  l_home_any_of[B]="$l_home_any"
+  # shellcheck disable=SC2016
+  l_c_before=' `set -f; if c=$(cat '"'"
+  # shellcheck disable=SC2016
+  l_c_after="/.sshcommand' 2>/dev/null) && set -- \$(printf %s \\\"\$c\\\") && [ \$# -gt 0 ]; then printf %s \\\"\$c\\\"; else echo false; fi\`"
+  l_before[C]="$(fn-escape-bre "$l_c_before" "$d")"
+  l_after[C]="$(fn-escape-bre "$l_c_after" "$d")"
+  l_name_pattern[C]="$l_quoted_name"
+  l_home_any_of[C]="$l_home_quoted"
+  l_d_before="$(fn-escape-bre " $l_current_before" "$d")"
+  l_d_after="$(fn-escape-bre "$l_current_after" "$d")"
+
+  if [ "$l_kind" = rewrite ]; then
+    # the same regexes as the classify script, so exactly the lines classified m and M change, each once
+    for l_form in $l_forms; do
+      l_rewrite+="s$d$l_start${l_name_pattern[$l_form]}${l_before[$l_form]}$l_home_current${l_after[$l_form]}$l_tail$d$(fn-escape-sed-replacement 'command="FINGERPRINT=' "$d")\\1$(fn-escape-sed-replacement ' NAME=\"' "$d")\\2$(fn-escape-sed-replacement "\\\" $l_current \$SSH_ORIGINAL_COMMAND\"" "$d")$d"$'\nt\n'
+    done
+    for l_form in $l_forms; do
+      l_rewrite+="s$d$l_start${l_name_pattern[$l_form]}${l_before[$l_form]}$l_home_literal${l_after[$l_form]}$l_tail$d$(fn-escape-sed-replacement 'command="FINGERPRINT=' "$d")\\1$(fn-escape-sed-replacement ' NAME=\"' "$d")\\2$(fn-escape-sed-replacement "\\\" $l_current_before" "$d")\\3$(fn-escape-sed-replacement "$l_current_after \$SSH_ORIGINAL_COMMAND\"" "$d")$d"$'\nt\n'
+    done
+    printf '%s' "$l_rewrite"
+    return 0
+  fi
+
+  # the first address that matches a line decides its code; the current form with an accepted name and the current home is left alone, and with another home reported
+  l_classify+="\\$d$l_start$l_quoted_name$l_d_before$l_home_current$l_d_after$l_tail${d}b"$'\n'
+  l_classify+="\\$d$l_start$l_quoted_name$l_d_before$l_home_quoted$l_d_after$l_tail${d}{=;s/.*/h/p;b"$'\n}\n'
+  # an older form with an accepted name is rewritten with the current home, or keeps a stored home that is another absolute path the login shell reads literally, so the key keeps its program; any other stored home is reported
+  for l_form in $l_forms; do
+    l_classify+="\\$d$l_start${l_name_pattern[$l_form]}${l_before[$l_form]}$l_home_current${l_after[$l_form]}$l_tail${d}{=;s/.*/m/p;b"$'\n}\n'
+  done
+  for l_form in $l_forms; do
+    l_classify+="\\$d$l_start${l_name_pattern[$l_form]}${l_before[$l_form]}$l_home_literal${l_after[$l_form]}$l_tail${d}{=;s/.*/M/p;b"$'\n}\n'
+  done
+  for l_form in $l_forms; do
+    l_classify+="\\$d$l_start${l_name_pattern[$l_form]}${l_before[$l_form]}${l_home_any_of[$l_form]}${l_after[$l_form]}$l_tail${d}{=;s/.*/p/p;b"$'\n}\n'
+  done
+  # a quoted name acl-add refuses, or an unquoted name outside the bytes read literally
+  l_classify+="\\$d$l_start$l_any_quoted$l_d_before$l_home_quoted$l_d_after$l_tail${d}{=;s/.*/r/p;b"$'\n}\n'
+  for l_form in C B; do
+    l_classify+="\\$d$l_start$l_any_quoted${l_before[$l_form]}${l_home_any_of[$l_form]}${l_after[$l_form]}$l_tail${d}{=;s/.*/r/p;b"$'\n}\n'
+  done
+  l_classify+="\\$d$l_start$l_any_name${l_before[A]}$l_home_any${l_after[A]}$l_tail${d}{=;s/.*/u/p;b"$'\n}\n'
+  # any other FINGERPRINT= command at the start of the line, a FINGERPRINT= command after other options, and lines without any command option;
+  # lines sshd skips, comments and blank lines, also with a carriage return, are not reported
+  l_classify+="\\$d^command=\"FINGERPRINT=${d}{=;s/.*/x/p;b"$'\n}\n'
+  l_classify+="\\$d$(fn-key-options-pattern)${d}{=;s/.*/o/p;b"$'\n}\n'
+  l_classify+="\\$d^[$l_blank]*#${d}b"$'\n'
+  l_classify+="\\$d^[$l_blank]*"$'\r'"\\{0,1\\}\$${d}b"$'\n'
+  l_classify+="\\$d$(fn-key-options-pattern '"')${d}b"$'\n'
+  l_classify+=$'=\ns/.*/k/p\n'
+  printf '%s' "$l_classify"
 }
 
 log-fail() {
@@ -1073,6 +1271,15 @@ sshcommand-acl-add() {
   fn-refuse-dotdot-home "$USER" "$USERHOME"
   FORCED_COMMAND="$(fn-forced-command "$USERHOME")" || exit 1
 
+  # the key is read before the lock, so a slow or endless input never holds it
+  if [[ -z "$KEY_FILE" ]]; then
+    KEY=$(cat)
+  else
+    KEY=$(cat "$KEY_FILE")
+  fi
+
+  # the lock is held from the first check through the append, so no other command changes the file in between
+  fn-lock-keys "$USER"
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   if [[ "$SSHCOMMAND_CHECK_DUPLICATE_NAME" == "true" ]] && NAME_PATTERN="$(fn-name-pattern "$NAME")"; then
     l_patterns=("$NAME_PATTERN")
@@ -1083,12 +1290,6 @@ sshcommand-acl-add() {
     if [ "$l_duplicate" = dup ]; then
       log-fail "Duplicate ssh key name"
     fi
-  fi
-
-  if [[ -z "$KEY_FILE" ]]; then
-    KEY=$(cat)
-  else
-    KEY=$(cat "$KEY_FILE")
   fi
 
   local count
@@ -1148,6 +1349,8 @@ sshcommand-acl-remove() {
   fi
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
+  # sed writes a new copy of the file and renames it, so the lock keeps an add or removal of another command from being lost
+  fn-lock-keys "$USER"
   fn-run-as-user "$USER" env LC_ALL=C sed --in-place "${l_sed_args[@]}" "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
   fn-run-as-user "$USER" chmod 0700 "$USERHOME/.ssh/authorized_keys" </dev/null || log-fail "$ERROR_MESSAGE"
 }
@@ -1156,7 +1359,7 @@ sshcommand-acl-remove-by-fingerprint() {
   declare desc="Removes SSH key by fingerprint"
   declare USER="$1" FINGERPRINT="$2"
   local ERROR_MESSAGE USERHOME l_algorithm l_check_patterns=() l_form l_found=false l_key l_line l_literal l_parsed l_pattern l_rest l_scan l_sed_args=() l_sed_literal l_status
-  local -A l_seen=()
+  local -A l_reported=()
 
   if [[ -z "$USER" ]] || [[ -z "$FINGERPRINT" ]]; then
     log-fail "Usage: sshcommand acl-remove-by-fingerprint" "$(fn-args "sshcommand-acl-remove-by-fingerprint")"
@@ -1180,6 +1383,8 @@ sshcommand-acl-remove-by-fingerprint() {
     l_sed_args+=(-e "/$(fn-stored-fingerprint-pattern "$l_form" "$l_sed_literal")/d")
   done
 
+  # the lock is held from the scan through the check after the rewrite, so the lines removed are the lines scanned and no other change is lost
+  fn-lock-keys "$USER"
   # lines of a key whose computed fingerprint it is are matched by the key field
   l_scan="$(fn-authorized-keys-fingerprint-scan "$USER" "$USERHOME" "$l_algorithm" "$FINGERPRINT" "${l_check_patterns[@]}")" || log-fail "$ERROR_MESSAGE"
   # the lines are split with parameter expansion, so no here-string can fail part-way
@@ -1198,8 +1403,8 @@ sshcommand-acl-remove-by-fingerprint() {
     elif [[ "$l_line" == "b "* ]]; then
       l_found=true
       l_key="${l_line#b }"
-      if [[ -z "${l_seen[$l_key]}" ]]; then
-        l_seen[$l_key]=1
+      if [[ -z "${l_reported[$l_key]}" ]]; then
+        l_reported[$l_key]=1
         l_pattern="$(fn-key-field-pattern "$l_key" /)" || log-fail "$ERROR_MESSAGE"
         l_sed_args+=(-e "/${l_pattern}[[:space:]]/d" -e "/$l_pattern\$/d")
         l_pattern="$(fn-key-field-pattern "$l_key")" || log-fail "$ERROR_MESSAGE"
@@ -1220,6 +1425,188 @@ sshcommand-acl-remove-by-fingerprint() {
   if [ "$l_status" = dup ]; then
     log-fail "The key with fingerprint $FINGERPRINT is still authorized for $USER: authorized_keys changed during the removal, run the command again"
   fi
+}
+
+sshcommand-acl-migrate() {
+  declare desc="Rewrites the forced commands of keys added by older versions to the one acl-add writes"
+  declare USER="$1"
+  local USERHOME l_classify l_code l_count l_error l_expected l_file l_line l_lines l_migrated=0 l_more l_next l_numbers l_output l_protocol l_rest l_rewrite l_script l_codes_done=" " l_spaces l_text l_warnings=() l_which
+
+  if [[ -z "$USER" ]]; then
+    log-fail "Usage: sshcommand acl-migrate" "$(fn-args "sshcommand-acl-migrate")"
+  fi
+
+  USERHOME="$(fn-user-home "$USER")" || exit 1
+  # the new forced commands name the home, so it is checked as acl-add checks it
+  fn-refuse-dotdot-home "$USER" "$USERHOME"
+  fn-forced-command "$USERHOME" "migrate keys" >/dev/null || exit 1
+  l_classify="$(fn-migrate-script classify "$USERHOME")" || log-fail "Unable to build the scripts of acl-migrate"
+  l_rewrite="$(fn-migrate-script rewrite "$USERHOME")" || log-fail "Unable to build the scripts of acl-migrate"
+  l_file="$USERHOME/.ssh/authorized_keys"
+  l_error="Unable to migrate $l_file as $USER (see the error above); it is either unchanged or completely migrated, run the command again to see which"
+
+  # shellcheck disable=SC2016
+  l_script='
+    export LC_ALL=C
+    file="$1"
+    classify="$2"
+    rewrite="$3"
+    max="$4"
+    # a symlink that points nowhere is not a missing file, and is refused below
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+      echo e
+      exit 0
+    fi
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+      printf "%s is not a readable regular file\n" "$file" >&2
+      exit 1
+    fi
+    # one copy, read once with a limit; every pass below reads that copy from its start through /dev/fd, so they all see the same content
+    copy_bounded "$file" "the most acl-migrate reads; remove keys you no longer need, or edit the file by hand" || exit 1
+    # sshd reads each line only up to a NUL byte and sed does not, and no version of sshcommand wrote one
+    bytes="$(tr -d "\\000" </dev/fd/9 | wc -c)" || exit 1
+    bytes="$(printf "%s" "$bytes" | tr -d " ")"
+    if [ "$bytes" != "$size" ]; then
+      printf "%s holds a NUL byte, which acl-migrate does not read; edit the file by hand\n" "$file" >&2
+      exit 1
+    fi
+    # each code is printed once with its count and at most its first 100 line numbers, so the output stays small whatever the file holds;
+    # the end record comes only after sed succeeded, so a failed pass is never read as a file with nothing to report,
+    # and after a newline, since sed prints the code of a last line without a final newline without one
+    summary="$({ sed -n -e "$classify" </dev/fd/9 && printf "\\nend\\n"; } | awk "
+      \$0 == \"\" { next }
+      !number && \$0 == \"end\" { done = 1; next }
+      !number { number = \$0; next }
+      { count[\$0]++; if (count[\$0] <= 100) numbers[\$0] = numbers[\$0] \" \" number; number = \"\" }
+      END {
+        if (!done) exit 1
+        split(\"h m M p r u x o k\", codes, \" \")
+        for (i = 1; i <= 9; i++) if (count[codes[i]]) print codes[i], count[codes[i]] numbers[codes[i]]
+      }
+    ")" || exit 1
+    migrated=0
+    while read -r code count _; do
+      case "$code" in
+        m | M) migrated=$((migrated + count)) ;;
+      esac
+    done <<EOF
+$summary
+EOF
+    # a file with nothing to migrate is never written, so it keeps its inode, time and mode
+    if [ "$migrated" -gt 0 ]; then
+      mode="$(stat -L -c %a "$file")" || exit 1
+      new="$(mktemp "$file.XXXXXX")" || exit 1
+      if ! sed -e "$rewrite" </dev/fd/9 >|"$new"; then
+        rm -f -- "$new"
+        exit 1
+      fi
+      newsize="$(wc -c <"$new")" || newsize=""
+      newsize="$(printf "%s" "$newsize" | tr -d " ")"
+      case "$newsize" in
+        "" | *[!0-9]*)
+          rm -f -- "$new"
+          exit 1
+          ;;
+      esac
+      if [ "$newsize" -gt "$max" ]; then
+        rm -f -- "$new"
+        printf "The migrated %s would be larger than 16 MiB (%s bytes), the most list and the checks of acl-add read; remove keys you no longer need first\n" "$file" "$max" >&2
+        exit 1
+      fi
+      # a new file renamed over the old one, as acl-remove does, so a login reads the old or the new file, never part of one
+      if ! chmod "$mode" "$new" || ! mv -f -- "$new" "$file"; then
+        rm -f -- "$new"
+        exit 1
+      fi
+    fi
+    if [ -n "$summary" ]; then
+      printf "%s\n" "$summary"
+    fi
+    echo e
+  '
+
+  # the migration reads and replaces the file in one step, so no add or removal may run in between
+  fn-lock-keys "$USER"
+  # root keeps at most 64 KiB of the output, as list keeps a bounded part of what it reads; the answer ends with e and no record holds one, so a cut answer never passes the check below
+  l_output="$(fn-run-as-user "$USER" /bin/sh -c "$(fn-read-bounded-script)$l_script" sh "$l_file" "$l_classify" "$l_rewrite" 16777216 </dev/null | head -c 65536)" || log-fail "$l_error"
+  # nocasematch would let an upper-case code or end record through the check, and the records are taken apart case-sensitively, so it is off until the report is read;
+  # each record is a code, a count and 1 to 100 line numbers, none starting with 0, so bash never reads one as octal
+  shopt -u nocasematch
+  l_protocol=$'^(([hmMpruxok]) [1-9][0-9]{0,8}( [1-9][0-9]{0,8}){1,100}\n)*e$'
+  if [[ ! "$l_output" =~ $l_protocol ]]; then
+    log-fail "$l_error"
+  fi
+
+  # the lines are split with parameter expansion, so no here-string can fail part-way;
+  # a record must end with a newline and each pass must consume it, so the loop always ends;
+  # the warnings are printed only once every record has been checked, so a malformed answer prints none
+  l_rest="${l_output%e}"
+  while [[ -n "$l_rest" ]]; do
+    if [[ "$l_rest" != *$'\n'* ]]; then
+      log-fail "$l_error"
+    fi
+    l_line="${l_rest%%$'\n'*}"
+    l_next="${l_rest#*$'\n'}"
+    if [[ "${#l_next}" -ge "${#l_rest}" ]]; then
+      log-fail "$l_error"
+    fi
+    l_rest="$l_next"
+    l_code="${l_line%% *}"
+    l_numbers="${l_line#* }"
+    l_count="${l_numbers%% *}"
+    l_numbers="${l_numbers#* }"
+    # each code comes once, with its count and its first line numbers, at most 100 of them
+    if [[ "$l_codes_done" == *" $l_code "* ]]; then
+      log-fail "$l_error"
+    fi
+    l_codes_done+="$l_code "
+    l_spaces="${l_numbers//[^ ]/}"
+    l_expected="$l_count"
+    if [[ "$l_count" -gt 100 ]]; then
+      l_expected=100
+    fi
+    if [[ "$((${#l_spaces} + 1))" -ne "$l_expected" ]]; then
+      log-fail "$l_error"
+    fi
+    if [ "$l_code" = m ] || [ "$l_code" = M ]; then
+      l_migrated=$((l_migrated + l_count))
+    fi
+    if [ "$l_code" = m ]; then
+      continue
+    fi
+    l_lines="${l_numbers// /, }"
+    l_more=""
+    if [[ "$l_count" -gt 100 ]]; then
+      l_more=" ... and $((l_count - 100)) more"
+    fi
+    l_which="lines $l_lines$l_more"
+    if [[ "$l_count" -eq 1 ]]; then
+      l_which="line $l_lines"
+    fi
+    if [ "$l_code" = h ]; then
+      l_text="the forced command acl-add writes, with a home directory other than $USERHOME, the current one; left as it is, add the key again to use the current home"
+    elif [ "$l_code" = M ]; then
+      l_text="migrated to the forced command acl-add writes, keeping the home directory stored in the line, which is not $USERHOME, the current one, so the key still runs the .sshcommand it ran before; add the key again to use the current home"
+    elif [ "$l_code" = p ]; then
+      l_text="a forced command of an older version whose home directory is not $USERHOME, the current one, and not an absolute path of only letters, digits and ._/@:+,-; left as it is, check it, then remove the key and add it again"
+    elif [ "$l_code" = r ]; then
+      l_text="a forced command with a name acl-add now refuses, holding a control character, double quote, backslash, dollar sign or backtick; left as it is, remove the key and add it again under another name"
+    elif [ "$l_code" = u ]; then
+      l_text="the forced command of versions before 0.2.0 with an unquoted name holding a byte other than letters, digits and ._@:%+,/-, which the login shell may have read differently; left as it is, remove the key and add it again"
+    elif [ "$l_code" = x ]; then
+      l_text="a FINGERPRINT= command acl-migrate does not recognise, such as one edited by hand; left as it is, check it, then remove the key and add it again"
+    elif [ "$l_code" = o ]; then
+      l_text="a FINGERPRINT= command after other options or spaces; left as it is, check it, then remove the key and add it again"
+    else
+      l_text="no command= option, so a key there is not restricted to the command in ~/.sshcommand; remove the line, or remove it and add the key with acl-add"
+    fi
+    l_warnings+=("$l_file $l_which: $l_text")
+  done
+  shopt -s nocasematch
+  for l_text in "${l_warnings[@]}"; do
+    log-warn "$l_text"
+  done
+  printf '%s\n' "Migrated $l_migrated lines of $l_file to the forced command acl-add writes"
 }
 
 sshcommand-list() {
@@ -1366,6 +1753,7 @@ sshcommand-help() {
   printf "  %-25s %-30s %s\\n" "acl-add" "$(fn-args "sshcommand-acl-add")" "$(fn-desc "sshcommand-acl-add")"
   printf "  %-25s %-30s %s\\n" "acl-remove" "$(fn-args "sshcommand-acl-remove")" "$(fn-desc "sshcommand-acl-remove")"
   printf "  %-25s %-30s %s\\n" "acl-remove-by-fingerprint" "$(fn-args "sshcommand-acl-remove-by-fingerprint")" "$(fn-desc "sshcommand-acl-remove-by-fingerprint")"
+  printf "  %-25s %-30s %s\\n" "acl-migrate" "$(fn-args "sshcommand-acl-migrate")" "$(fn-desc "sshcommand-acl-migrate")"
   printf "  %-25s %-30s %s\\n" "list" "$(fn-args "sshcommand-list")" "$(fn-desc "sshcommand-list")"
   printf "  %-25s %-30s %s\\n" "help" "$(fn-args "sshcommand-help")" "$(fn-desc "sshcommand-help")"
   printf "  %-25s %-30s %s\\n" "version" "$(fn-args "sshcommand-version")" "$(fn-desc "sshcommand-version")"

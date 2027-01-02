@@ -16,15 +16,30 @@ setup() {
   SHIM_BACKUP_DIR=""
   # record_zombies sets this; nothing_left_behind does not count the zombies in it
   ZOMBIES_BEFORE=""
+  # a test that starts more sshcommand commands in the background, each in a session of its own, adds their pids; teardown ends their process groups
+  EXTRA_PIDS=()
+  # move_flock_aside sets this to the directory holding flock; teardown puts it back
+  FLOCK_BACKUP_DIR=""
   create_user
   create_test_key "$TEST_KEY_NAME"
 }
 
 teardown() {
   local moved_home
+  local extra_pid
+  for extra_pid in "${EXTRA_PIDS[@]}"; do
+    kill -KILL -- "-$extra_pid" 2>/dev/null || true
+    wait "$extra_pid" 2>/dev/null || true
+  done
   if [[ -n "$BACKGROUND_PID" ]]; then
     kill_background_processes
   fi
+  if [[ -n "$FLOCK_BACKUP_DIR" ]]; then
+    mv -T -- "$FLOCK_BACKUP_DIR/flock" /usr/bin/flock
+    rm -rf "$FLOCK_BACKUP_DIR"
+  fi
+  # the lock directory is made again by the next command that needs it
+  rm -rf /run/sshcommand
   local program
   for program in "${INSTALLED_SHIMS[@]}"; do
     rm -f "/usr/local/bin/$program"
@@ -3823,12 +3838,18 @@ process_group_gone() {
 
 # runs the command $@ every tenth of a second until it succeeds, and fails after ten seconds
 wait_until() {
-  local i
-  for ((i = 0; i < 100; i++)); do
+  wait_within 10 "$@"
+}
+
+# waits at most $1 seconds for the command after it to succeed
+wait_within() {
+  local i limit="$1"
+  shift
+  for ((i = 0; i < limit * 10; i++)); do
     "$@" && return 0
     sleep 0.1
   done
-  flunk "timed out waiting for: $*"
+  flunk "timed out after $limit seconds waiting for: $*"
 }
 
 @test "(core) sshcommand list (a signal during the read leaves no path to write through)" {
@@ -4113,7 +4134,8 @@ run_limited() {
   fi
   SSHCOMMAND_AS_USER_TIMEOUT="$limit" setsid sshcommand "$@" >"$SCRATCH_DIR/stdout" 2>"$SCRATCH_DIR/stderr" </dev/null 3>&- &
   BACKGROUND_PID=$!
-  wait_until process_group_gone "$BACKGROUND_PID"
+  # a command may run for the limit and then take a few seconds to stop
+  wait_within "$((limit + 10))" process_group_gone "$BACKGROUND_PID"
   LIMITED_STATUS=0
   wait "$BACKGROUND_PID" || LIMITED_STATUS=$?
   echo "sshcommand $*: status $LIMITED_STATUS, stdout: $(cat "$SCRATCH_DIR/stdout"), stderr: $(cat "$SCRATCH_DIR/stderr")"
@@ -4688,4 +4710,892 @@ install_failing_input_mktemp_shim() {
   run env SHELLOPTS=noclobber sshcommand list "$TEST_USER"
   echo "list: status $status, output: $output"
   assert_success "$(list_text_line "$(sha256_of key_new)" new "$DEFAULT_ALLOWED_KEYS")"
+}
+
+# prints, with a newline, an authorized_keys line for the test key $3 under the name $2 with the forced command of the form $1: A, before 0.2.0, with the name unquoted; B, 0.2.0 to 0.20.2; C, #321; D, what acl-add writes now;
+# $4 replaces the home directory in the forced command, and $5 the default options, or - for none
+forced_line() {
+  local form="$1" name="$2" key="$3" home="${4:-/home/${TEST_USER}}" options="${5:-$DEFAULT_ALLOWED_KEYS}" forced name_field
+  case "$form" in
+    A | B)
+      # shellcheck disable=SC2016
+      forced='`cat '"$home"'/.sshcommand`'
+      ;;
+    C)
+      # shellcheck disable=SC2016
+      forced='`set -f; if c=$(cat '"'$home/.sshcommand'"' 2>/dev/null) && set -- $(printf %s \"$c\") && [ $# -gt 0 ]; then printf %s \"$c\"; else echo false; fi`'
+      ;;
+    D)
+      # shellcheck disable=SC2016
+      forced="$(bash -c 'source /usr/local/bin/sshcommand && fn-forced-command "$1"' _ "$home")"
+      ;;
+  esac
+  name_field="NAME=\\\"$name\\\""
+  if [[ "$form" == A ]]; then
+    name_field="NAME=$name"
+  fi
+  if [[ "$options" == - ]]; then
+    options=""
+  else
+    options=",$options"
+  fi
+  # shellcheck disable=SC2016
+  printf 'command="FINGERPRINT=%s %s %s $SSH_ORIGINAL_COMMAND"%s %s\n' "$(sha256_of "$key")" "$name_field" "$forced" "$options" "$(cat "${TEST_KEY_DIR}/$key.pub")"
+}
+
+# prints the summary acl-migrate prints for $1 migrated lines, with $2 as the home
+migrated_summary() {
+  echo "Migrated $1 lines of ${2:-/home/${TEST_USER}}/.ssh/authorized_keys to the forced command acl-add writes"
+}
+
+# prints the warning acl-migrate prints for the code $1 and the lines $2, such as "line 3" or "lines 3, 5", with $3 as the current home
+migrate_warning() {
+  local home="${3:-/home/${TEST_USER}}" text
+  case "$1" in
+    h) text="the forced command acl-add writes, with a home directory other than $home, the current one; left as it is, add the key again to use the current home" ;;
+    M) text="migrated to the forced command acl-add writes, keeping the home directory stored in the line, which is not $home, the current one, so the key still runs the .sshcommand it ran before; add the key again to use the current home" ;;
+    p) text="a forced command of an older version whose home directory is not $home, the current one, and not an absolute path of only letters, digits and ._/@:+,-; left as it is, check it, then remove the key and add it again" ;;
+    r) text="a forced command with a name acl-add now refuses, holding a control character, double quote, backslash, dollar sign or backtick; left as it is, remove the key and add it again under another name" ;;
+    u) text="the forced command of versions before 0.2.0 with an unquoted name holding a byte other than letters, digits and ._@:%+,/-, which the login shell may have read differently; left as it is, remove the key and add it again" ;;
+    x) text="a FINGERPRINT= command acl-migrate does not recognise, such as one edited by hand; left as it is, check it, then remove the key and add it again" ;;
+    o) text="a FINGERPRINT= command after other options or spaces; left as it is, check it, then remove the key and add it again" ;;
+    k) text="no command= option, so a key there is not restricted to the command in ~/.sshcommand; remove the line, or remove it and add the key with acl-add" ;;
+  esac
+  echo "$home/.ssh/authorized_keys $2: $text"
+}
+
+migrate_error() {
+  echo "Unable to migrate ${1:-/home/${TEST_USER}}/.ssh/authorized_keys as ${TEST_USER} (see the error above); it is either unchanged or completely migrated, run the command again to see which"
+}
+
+run_migrate() {
+  run sshcommand acl-migrate "$TEST_USER"
+  echo "acl-migrate: status $status, output: $output"
+}
+
+# prints the inode, modification time and mode of authorized_keys
+authorized_keys_stat() {
+  stat -c '%i %Y %a' "/home/${TEST_USER}/.ssh/authorized_keys"
+}
+
+@test "(core) sshcommand acl-migrate (each older forced command becomes the one acl-add writes)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" form
+  add_named_key current key_current
+  for form in A B C; do
+    create_test_key "key_$form"
+    forced_line "$form" "user-$form" "key_$form" >>"$authorized_keys"
+  done
+
+  run_migrate
+  assert_success "$(migrated_summary 3)"
+
+  # the expected lines are the ones acl-add writes for the same names and keys
+  authorized_keys_line key_current >"$TEST_KEY_DIR/expected_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/migrated_keys"
+  for form in A B C; do
+    run sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of "key_$form")"
+    assert_success
+    run sshcommand acl-add "$TEST_USER" "user-$form" "${TEST_KEY_DIR}/key_$form.pub"
+    assert_success
+    authorized_keys_line "key_$form" >>"$TEST_KEY_DIR/expected_keys"
+  done
+  cmp "$TEST_KEY_DIR/expected_keys" "$TEST_KEY_DIR/migrated_keys" || flunk "the migrated lines are not the lines acl-add writes"
+}
+
+@test "(core) sshcommand acl-migrate (keeps every other byte of the file)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_a
+  create_test_key key_b
+  create_test_key key_crlf
+  create_test_key key_c
+  create_test_key key_custom
+  {
+    printf '# a comment with command="FINGERPRINT=x\n\n'
+    printf 'command="echo hi",no-pty %s\n' "$(cat "${TEST_KEY_DIR}/key_custom.pub")"
+    forced_line B name-b key_b "" 'no-pty,environment="X=a, b"' | sed 's/$/ extra comment/'
+    forced_line B name-crlf key_crlf | sed 's/$/\r/'
+    printf '\r\n  \t\n'
+    forced_line A name-a key_a "" -
+    forced_line C name-c key_c | tr -d '\n'
+  } >"$authorized_keys"
+  {
+    printf '# a comment with command="FINGERPRINT=x\n\n'
+    printf 'command="echo hi",no-pty %s\n' "$(cat "${TEST_KEY_DIR}/key_custom.pub")"
+    forced_line D name-b key_b "" 'no-pty,environment="X=a, b"' | sed 's/$/ extra comment/'
+    forced_line D name-crlf key_crlf | sed 's/$/\r/'
+    printf '\r\n  \t\n'
+    forced_line D name-a key_a "" -
+    forced_line D name-c key_c | tr -d '\n'
+  } >"$TEST_KEY_DIR/expected_keys"
+  chmod 0640 "$authorized_keys"
+
+  run_migrate
+  assert_success "$(migrated_summary 4)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+  assert_equal "$TEST_USER 640" "$(stat -c '%U %a' "$authorized_keys")"
+}
+
+@test "(core) sshcommand acl-migrate (a second run and a file in the current form change nothing)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" before
+  add_named_key current key_current
+  create_test_key key_b
+  create_test_key key_other
+  forced_line D other key_other /old/home >>"$authorized_keys"
+  before="$(authorized_keys_stat)"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  sleep 1.1
+  run_migrate
+  assert_success "$(migrate_warning h "line 2")"$'\n'"$(migrated_summary 0)"
+  assert_equal "$before" "$(authorized_keys_stat)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  forced_line B name-b key_b >>"$authorized_keys"
+  run_migrate
+  assert_success "$(migrate_warning h "line 2")"$'\n'"$(migrated_summary 1)"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  before="$(authorized_keys_stat)"
+  sleep 1.1
+  run_migrate
+  assert_success "$(migrate_warning h "line 2")"$'\n'"$(migrated_summary 0)"
+  assert_equal "$before" "$(authorized_keys_stat)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-migrate (migrated keys run the stored program without pathname expansion and fail closed)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" form shell
+  make_args_program
+  touch "/home/${TEST_USER}/globbed"
+  : >"$authorized_keys"
+  for form in A B C; do
+    create_test_key "key_$form"
+    forced_line "$form" "user-$form" "key_$form" >>"$authorized_keys"
+  done
+
+  # baseline: the line of 0.20.2 lets the login shell expand * and runs the SSH command when .sshcommand is blank
+  rm -f "$SCRATCH_DIR/args"
+  login_with_key user-B bash "" 'one *'
+  assert_equal "$(printf 'user-B\n%s\n[one]\n[globbed]' "$(sha256_of key_B)")" "$(cat "$SCRATCH_DIR/args")"
+
+  run_migrate
+  assert_success "$(migrated_summary 3)"
+  for form in A B C; do
+    for shell in bash sh; do
+      rm -f "$SCRATCH_DIR/args"
+      login_with_key "user-$form" "$shell" "" 'one *'
+      assert_success ""
+      assert_equal "$(printf 'user-%s\n%s\n[one]\n[*]' "$form" "$(sha256_of "key_$form")")" "$(cat "$SCRATCH_DIR/args")"
+    done
+  done
+  printf '  \n' >"/home/${TEST_USER}/.sshcommand"
+  for form in A B C; do
+    for shell in bash sh; do
+      login_with_key "user-$form" "$shell"
+      assert_exit_status 1
+      assert_output ""
+    done
+  done
+}
+
+@test "(core) sshcommand acl-migrate (stored home directories)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" id
+  for id in slash dot old other punct relative current-d old-d; do
+    create_test_key "key_$id"
+  done
+  {
+    forced_line B slash key_slash "/home/${TEST_USER}/"
+    forced_line A dot key_dot "//home/./${TEST_USER}/."
+    forced_line B old key_old /old/home
+    forced_line C other key_other /srv/other-home
+    forced_line B punct key_punct '/tmp/a b;&(x)*'
+    forced_line A relative key_relative old/home
+    forced_line D current-d key_current-d "/home//${TEST_USER}/"
+    forced_line D old-d key_old-d /old/home
+  } >"$authorized_keys"
+  {
+    forced_line D slash key_slash
+    forced_line D dot key_dot
+    forced_line D old key_old /old/home
+    forced_line D other key_other /srv/other-home
+    forced_line B punct key_punct '/tmp/a b;&(x)*'
+    forced_line A relative key_relative old/home
+    forced_line D current-d key_current-d "/home//${TEST_USER}/"
+    forced_line D old-d key_old-d /old/home
+  } >"$TEST_KEY_DIR/expected_keys"
+
+  run_migrate
+  assert_success "$(migrate_warning h "line 8")"$'\n'"$(migrate_warning M "lines 3, 4")"$'\n'"$(migrate_warning p "lines 5, 6")"$'\n'"$(migrated_summary 4)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+
+  # a current home with spaces and shell characters is written single-quoted, and its stored form counts as the current one
+  usermod -m -d "$PUNCT_HOME" "$TEST_USER"
+  authorized_keys="$PUNCT_HOME/.ssh/authorized_keys"
+  forced_line B punct key_punct "$PUNCT_HOME/" >"$authorized_keys"
+  run_migrate
+  assert_success "$(migrated_summary 1 "$PUNCT_HOME")"
+  forced_line D punct key_punct "$PUNCT_HOME" >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+  grep -qF "cat '$PUNCT_HOME/.sshcommand'" "$authorized_keys" || flunk "the home is not single-quoted"
+}
+
+@test "(core) sshcommand acl-migrate (names acl-add refuses are reported and kept)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" id
+  for id in tab dollar backtick quote good; do
+    create_test_key "key_$id"
+  done
+  {
+    forced_line B $'a\tb' key_tab
+    forced_line C 'a$HOME' key_dollar
+    forced_line D 'a`id`' key_backtick
+    forced_line B 'a\"b' key_quote
+    forced_line B good key_good
+  } >"$authorized_keys"
+  {
+    head -n 4 "$authorized_keys"
+    forced_line D good key_good
+  } >"$TEST_KEY_DIR/expected_keys"
+
+  run_migrate
+  assert_success "$(migrate_warning r "lines 1, 2, 3, 4")"$'\n'"$(migrated_summary 1)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+@test "(core) sshcommand acl-migrate (unquoted names are migrated only when the login shell read them literally)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" id
+  for id in plain punct equals tilde glob utf8 space; do
+    create_test_key "key_$id"
+  done
+  {
+    forced_line A deploy key_plain
+    forced_line A 'a.b@c:d%e+f,g/h-i_J9' key_punct
+    forced_line A 'a=b' key_equals
+    forced_line A 'a~b' key_tilde
+    forced_line A 'x*' key_glob
+    forced_line A $'caf\xc3\xa9' key_utf8
+  } >"$authorized_keys"
+  {
+    forced_line D deploy key_plain
+    forced_line D 'a.b@c:d%e+f,g/h-i_J9' key_punct
+    sed -n '3,6p' "$authorized_keys"
+  } >"$TEST_KEY_DIR/expected_keys"
+
+  run_migrate
+  assert_success "$(migrate_warning u "lines 3, 4, 5, 6")"$'\n'"$(migrated_summary 2)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+@test "(core) sshcommand acl-migrate (reports lines it does not recognise and key lines without a command option)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" id
+  for id in bare restrict after spaces edited fp; do
+    create_test_key "key_$id"
+  done
+  {
+    cat "${TEST_KEY_DIR}/key_bare.pub"
+    printf 'restrict,pty %s\n' "$(cat "${TEST_KEY_DIR}/key_restrict.pub")"
+    forced_line B after key_after | sed 's/^/no-pty,/'
+    forced_line B spaces key_spaces | sed 's/^/  /'
+    printf 'command="FINGERPRINT=%s NAME=\\"edited\\" /bin/sh" %s\n' "$(sha256_of key_edited)" "$(cat "${TEST_KEY_DIR}/key_edited.pub")"
+    forced_line B fp key_fp | sed 's/FINGERPRINT=SHA256:/FINGERPRINT=SHA256:\$/'
+    printf '  # %s\n' "$(cat "${TEST_KEY_DIR}/key_bare.pub")"
+    printf '\r\n'
+    printf 'command="/bin/true" %s\n' "$(cat "${TEST_KEY_DIR}/key_bare.pub")"
+    printf 'environment="A=1",command="/bin/true" %s\n' "$(cat "${TEST_KEY_DIR}/key_bare.pub")"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+
+  run_migrate
+  assert_success "$(migrate_warning x "lines 5, 6")"$'\n'"$(migrate_warning o "lines 3, 4")"$'\n'"$(migrate_warning k "lines 1, 2")"$'\n'"$(migrated_summary 0)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-migrate (reports at most 100 line numbers for each kind)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" numbers
+  yes a | head -n 250 >"$authorized_keys"
+  numbers="$(seq -s ', ' 1 100)"
+  run_migrate
+  assert_success "$(migrate_warning k "lines $numbers ... and 150 more")"$'\n'"$(migrated_summary 0)"
+
+  # about 8 million short lines still give a short report, well within the time limit
+  yes a | head -c 16777216 >"$authorized_keys"
+  run_limited 120 acl-migrate "$TEST_USER"
+  assert_equal 0 "$LIMITED_STATUS"
+  assert_equal "$(migrate_warning k "lines $numbers ... and 8388508 more")" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand acl-migrate (a NUL byte stops it without a change)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_b
+  {
+    forced_line B name-b key_b
+    printf '# a\0b\n'
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run_migrate
+  assert_failure "$authorized_keys holds a NUL byte, which acl-migrate does not read; edit the file by hand"$'\n'"$(migrate_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-migrate (reads and writes at most 16 MiB)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line
+  create_test_key key_b
+  line="$(forced_line B name-b key_b)"
+  # about 14 MB of old lines grow past 16 MiB once migrated
+  yes "$line" | head -c "$((14000000 / (${#line} + 1) * (${#line} + 1)))" >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run_limited 120 acl-migrate "$TEST_USER"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "The migrated $authorized_keys would be larger than 16 MiB (16777216 bytes), the most list and the checks of acl-add read; remove keys you no longer need first"$'\n'"$(migrate_error)" "$(cat "$SCRATCH_DIR/stderr")"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+  [[ -z "$(find "/home/${TEST_USER}/.ssh" -name 'authorized_keys.*')" ]] || flunk "a temporary file was left behind"
+
+  {
+    printf '%s\n' "$line"
+    head -c 16777216 /dev/zero | tr '\0' x
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run_limited 120 acl-migrate "$TEST_USER"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$authorized_keys is larger than 16 MiB (16777216 bytes), the most acl-migrate reads; remove keys you no longer need, or edit the file by hand"$'\n'"$(migrate_error)" "$(cat "$SCRATCH_DIR/stderr")"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand acl-migrate (missing, unreadable and refused files and homes)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  rm -f "$authorized_keys"
+  run_migrate
+  assert_success "$(migrated_summary 0)"
+  [[ ! -e "$authorized_keys" ]] || flunk "acl-migrate created authorized_keys"
+
+  mkdir "$authorized_keys"
+  run_migrate
+  assert_failure "$authorized_keys is not a readable regular file"$'\n'"$(migrate_error)"
+  rmdir "$authorized_keys"
+
+  # a symlink that points nowhere is not a missing file
+  ln -s "/home/${TEST_USER}/.ssh/no-such-file" "$authorized_keys"
+  run_migrate
+  assert_failure "$authorized_keys is not a readable regular file"$'\n'"$(migrate_error)"
+  [[ -L "$authorized_keys" ]] && [[ ! -e "$authorized_keys" ]] || flunk "acl-migrate changed the symlink"
+  rm -f "$authorized_keys"
+
+  run sshcommand acl-migrate sshcommand-no-such-user
+  assert_failure '"sshcommand-no-such-user" is not a user on this system'
+  run sshcommand acl-migrate
+  assert_failure
+  [[ "$output" == "Usage: sshcommand acl-migrate <USER>"* ]] || flunk "no usage line"
+
+  usermod -d "/home/${TEST_USER}/../${TEST_USER}" "$TEST_USER"
+  run_migrate
+  assert_failure "$(dotdot_home_error "/home/${TEST_USER}/../${TEST_USER}")"
+  usermod -d "/home/${TEST_USER}" "$TEST_USER"
+
+  usermod -m -d "$QUOTE_HOME" "$TEST_USER"
+  run_migrate
+  assert_failure "Unable to migrate keys: the home directory $QUOTE_HOME contains a quote, backslash, backtick or newline"
+}
+
+@test "(core) sshcommand acl-migrate (authorized_keys swapped for a FIFO after the check stops it at the limit)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  # a FIFO found by the check is refused at once
+  fifo_authorized_keys
+  run_migrate
+  assert_failure "$authorized_keys is not a readable regular file"$'\n'"$(migrate_error)"
+  rm -f "$authorized_keys"
+  add_named_key good key_good
+  install_swap_shim 1 fifo
+  run_limited 2 acl-migrate "$TEST_USER"
+  assert_equal 1 "$LIMITED_STATUS"
+  assert_equal "$(timeout_line)"$'\n'"$(migrate_error)" "$(cat "$SCRATCH_DIR/stderr")"
+}
+
+@test "(core) sshcommand help (lists acl-migrate)" {
+  run sshcommand help
+  assert_line "$(printf '  %-25s %-30s %s' acl-migrate '<USER> ' 'Rewrites the forced commands of keys added by older versions to the one acl-add writes')"
+}
+
+# prints the lock file of the test user
+lock_file() {
+  echo "/run/sshcommand/$(id -u "$TEST_USER").lock"
+}
+
+lock_held() {
+  ! flock -n "$(lock_file)" true
+}
+
+lock_error() {
+  echo "Unable to change the keys of ${TEST_USER}: another sshcommand command held the lock $(lock_file) for 1 seconds, the limit SSHCOMMAND_AS_USER_TIMEOUT sets; try again"
+}
+
+# installs a shim for $1 that pauses the first call run as the test user whose arguments hold the word $2 while SCRATCH_DIR/armed exists: it makes SCRATCH_DIR/paused and waits at most 20 s for SCRATCH_DIR/release;
+# the shim for sed runs sed --in-place itself, reading the file before the pause and renaming the new copy after it, so the pause falls where sed --in-place has read the file and not yet replaced it
+install_pause_shim() {
+  local program="$1" word="$2" real shim="/usr/local/bin/$1"
+  if [[ -z "$SCRATCH_DIR" ]]; then
+    make_scratch_dir
+  fi
+  prepare_shim "$program"
+  real="$(shim_real "$program")"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\ndir=%q\nreal=%q\nword=%q\n' "$SCRATCH_DIR" "$real" "$word" >"$shim"
+  # shellcheck disable=SC2016
+  cat >>"$shim" <<'EOF'
+pause() {
+  if [ "$(id -u)" != 0 ] && [ -e "$dir/armed" ] && mkdir "$dir/paused" 2>/dev/null; then
+    i=0
+    while [ ! -e "$dir/release" ] && [ "$i" -lt 200 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+  fi
+}
+match=""
+for arg; do
+  if [ "$arg" = "$word" ]; then
+    match=1
+  fi
+done
+if [ -z "$match" ]; then
+  exec "$real" "$@"
+fi
+if [ "${real##*/}" = sed ]; then
+  for arg; do
+    shift
+    if [ "$arg" != --in-place ]; then
+      set -- "$@" "$arg"
+    fi
+    file="$arg"
+  done
+  tmp="$(mktemp "$file.XXXXXX")" || exit 1
+  "$real" "$@" >"$tmp" || exit 1
+  pause
+  exec /bin/mv -f "$tmp" "$file"
+fi
+pause
+exec "$real" "$@"
+EOF
+  chmod 0755 "$shim"
+}
+
+# starts sshcommand with the arguments in a session of its own in the background, with its output in SCRATCH_DIR/<$1>.out and .err, and sets STARTED_PID; teardown ends it
+start_sshcommand() {
+  local id="$1"
+  shift
+  setsid sshcommand "$@" >"$SCRATCH_DIR/$id.out" 2>"$SCRATCH_DIR/$id.err" </dev/null &
+  STARTED_PID=$!
+  EXTRA_PIDS+=("$STARTED_PID")
+}
+
+# waits at most ten seconds for the sshcommand started as STARTED_PID $1 to end, and sets STARTED_STATUS
+finish_sshcommand() {
+  wait_until process_group_gone "$1"
+  STARTED_STATUS=0
+  wait "$1" || STARTED_STATUS=$?
+}
+
+# holds the lock of the test user from a process in a session of its own, which teardown ends
+hold_lock() {
+  mkdir -p -m 0700 /run/sshcommand
+  setsid flock "$(lock_file)" sleep 60 </dev/null >/dev/null 2>&1 &
+  BACKGROUND_PID=$!
+  wait_until lock_held
+}
+
+@test "(core) sshcommand acl-add, acl-remove, acl-remove-by-fingerprint and acl-migrate (wait for the lock at most the limit)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  add_named_key present key_present
+  create_test_key key_new
+  create_test_key key_b
+  forced_line B name-b key_b >>"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  hold_lock
+
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_failure "$(lock_error)"
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-remove "$TEST_USER" present
+  assert_failure "$(lock_error)"
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_present)"
+  assert_failure "$(lock_error)"
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-migrate "$TEST_USER"
+  assert_failure "$(lock_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed while the lock was held"
+  # list only reads, and takes no lock
+  run sshcommand list "$TEST_USER" present
+  assert_success
+
+  kill_background_processes
+  BACKGROUND_PID=""
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-migrate "$TEST_USER"
+  assert_success "$(migrated_summary 1)"
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_success
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-remove "$TEST_USER" new
+  assert_success
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_present)"
+  assert_success
+  forced_line D name-b key_b >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+@test "(core) sshcommand acl-migrate (an add or removal during the migration is not lost)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" migrate_pid other_pid
+  create_test_key key_b
+  create_test_key key_gone
+  create_test_key key_new
+  {
+    forced_line B name-b key_b
+    forced_line B gone key_gone
+  } >"$authorized_keys"
+  install_pause_shim mv -f
+  touch "$SCRATCH_DIR/armed"
+
+  start_sshcommand migrate acl-migrate "$TEST_USER"
+  migrate_pid="$STARTED_PID"
+  wait_until test -d "$SCRATCH_DIR/paused"
+  start_sshcommand add acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  other_pid="$STARTED_PID"
+  start_sshcommand remove acl-remove "$TEST_USER" gone
+  # without the lock, both finish here, before the rename of the migration
+  sleep 3
+  touch "$SCRATCH_DIR/release"
+  finish_sshcommand "$migrate_pid"
+  assert_equal 0 "$STARTED_STATUS"
+  finish_sshcommand "$other_pid"
+  assert_equal 0 "$STARTED_STATUS"
+  finish_sshcommand "$STARTED_PID"
+  assert_equal 0 "$STARTED_STATUS"
+
+  {
+    forced_line D name-b key_b
+    authorized_keys_line key_new
+  } >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+@test "(core) sshcommand acl-add (two adds of the same name at once store only one)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" first_pid first_status
+  create_test_key key_one
+  create_test_key key_two
+  install_pause_shim tee -a
+  touch "$SCRATCH_DIR/armed"
+
+  start_sshcommand one acl-add "$TEST_USER" same "${TEST_KEY_DIR}/key_one.pub"
+  first_pid="$STARTED_PID"
+  wait_until test -d "$SCRATCH_DIR/paused"
+  start_sshcommand two acl-add "$TEST_USER" same "${TEST_KEY_DIR}/key_two.pub"
+  sleep 3
+  touch "$SCRATCH_DIR/release"
+  finish_sshcommand "$first_pid"
+  first_status="$STARTED_STATUS"
+  finish_sshcommand "$STARTED_PID"
+  assert_equal "0 1" "$first_status $STARTED_STATUS"
+  assert_equal "Duplicate ssh key name" "$(cat "$SCRATCH_DIR/two.err")"
+  authorized_keys_line key_one >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+@test "(core) sshcommand acl-remove and acl-remove-by-fingerprint (two removals at once both stay removed)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" first_pid first_status
+  add_named_key one key_one
+  add_named_key two key_two
+  add_named_key keep key_keep
+  install_pause_shim sed --in-place
+  touch "$SCRATCH_DIR/armed"
+
+  start_sshcommand one acl-remove "$TEST_USER" one
+  first_pid="$STARTED_PID"
+  wait_until test -d "$SCRATCH_DIR/paused"
+  start_sshcommand two acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_two)"
+  sleep 3
+  touch "$SCRATCH_DIR/release"
+  finish_sshcommand "$first_pid"
+  assert_equal 0 "$STARTED_STATUS"
+  finish_sshcommand "$STARTED_PID"
+  assert_equal 0 "$STARTED_STATUS"
+  authorized_keys_line key_keep >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+@test "(core) sshcommand acl-remove-by-fingerprint (two removals of the same key at once: exactly one finds it)" {
+  local first_pid first_status
+  add_named_key one key_one
+  add_named_key keep key_keep
+  install_pause_shim sed --in-place
+  touch "$SCRATCH_DIR/armed"
+
+  start_sshcommand one acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_one)"
+  first_pid="$STARTED_PID"
+  wait_until test -d "$SCRATCH_DIR/paused"
+  start_sshcommand two acl-remove-by-fingerprint "$TEST_USER" "$(sha256_of key_one)"
+  sleep 3
+  touch "$SCRATCH_DIR/release"
+  finish_sshcommand "$first_pid"
+  first_status="$STARTED_STATUS"
+  finish_sshcommand "$STARTED_PID"
+  assert_equal "0 1" "$first_status $STARTED_STATUS"
+  assert_equal "No key with fingerprint $(sha256_of key_one) is authorized for ${TEST_USER}" "$(cat "$SCRATCH_DIR/two.err")"
+}
+
+@test "(core) sshcommand acl-remove (killing sshcommand alone keeps the lock until the step run as the user ends)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  add_named_key one key_one
+  add_named_key keep key_keep
+  install_pause_shim sed --in-place
+  touch "$SCRATCH_DIR/armed"
+
+  start_sshcommand one acl-remove "$TEST_USER" one
+  wait_until test -d "$SCRATCH_DIR/paused"
+  # only the main process is killed, as by the OOM killer; the step run as the user goes on
+  kill -KILL "$STARTED_PID"
+  wait "$STARTED_PID" 2>/dev/null || true
+  lock_held || flunk "the lock was freed while the step run as the user was still running"
+  touch "$SCRATCH_DIR/release"
+  wait_until lock_free
+  authorized_keys_line key_keep >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+lock_free() {
+  flock -n "$(lock_file)" true
+}
+
+lock_dir_error() {
+  echo "Unable to change the keys of ${TEST_USER}: /run/sshcommand must be a directory, not a symlink, owned by root and with no permission for group or others"
+}
+
+lock_file_error() {
+  echo "Unable to change the keys of ${TEST_USER}: the lock file $(lock_file) must be owned by root and have no permission for group or others; remove it, and sshcommand creates it again"
+}
+
+@test "(core) sshcommand acl-add (the lock directory and the lock file must be root's own and closed to others)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" kind
+  create_test_key key_new
+  make_scratch_dir
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  for kind in symlink owner 0770 0711 0755 0705 0750 file; do
+    rm -rf /run/sshcommand
+    case "$kind" in
+      symlink) ln -s "$SCRATCH_DIR" /run/sshcommand ;;
+      owner)
+        mkdir -m 0700 /run/sshcommand
+        chown "$TEST_USER" /run/sshcommand
+        ;;
+      0*) mkdir -m "$kind" /run/sshcommand ;;
+      file) touch /run/sshcommand ;;
+    esac
+    run sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+    echo "lock directory $kind: status $status, output: $output"
+    assert_failure "$(lock_dir_error)"
+    # no user may open a lock file: flock takes an exclusive lock through a descriptor opened only for reading
+    if [[ "$kind" == 0* ]] && runuser -u "$TEST_USER" -- flock -n "$(lock_file)" true 2>/dev/null; then
+      flunk "$TEST_USER can take the lock $(lock_file) in a lock directory $kind"
+    fi
+  done
+  # a lock file a user may open, or that is not root's, is refused
+  for kind in 0644 0640 0604 owner; do
+    rm -rf /run/sshcommand
+    mkdir -m 0700 /run/sshcommand
+    touch "$(lock_file)"
+    case "$kind" in
+      owner)
+        chmod 0600 "$(lock_file)"
+        chown "$TEST_USER" "$(lock_file)"
+        ;;
+      *) chmod "$kind" "$(lock_file)" ;;
+    esac
+    run sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+    echo "lock file $kind: status $status, output: $output"
+    assert_failure "$(lock_file_error)"
+  done
+  rm -rf /run/sshcommand
+  mkdir -m 0700 /run/sshcommand
+  # anything at the lock path but a regular file is refused before it is opened: a FIFO would make the open wait with no limit, and a symlink would be followed
+  for kind in directory fifo symlink dangling; do
+    rm -rf /run/sshcommand
+    mkdir -m 0700 /run/sshcommand
+    case "$kind" in
+      directory) mkdir "$(lock_file)" ;;
+      fifo) mkfifo -m 0600 "$(lock_file)" ;;
+      symlink)
+        touch /run/sshcommand/target
+        chmod 0600 /run/sshcommand/target
+        ln -s target "$(lock_file)"
+        ;;
+      dangling) ln -s no-such-target "$(lock_file)" ;;
+    esac
+    run timeout 10 sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+    echo "lock file $kind: status $status, output: $output"
+    assert_failure "$(lock_file_error)"
+  done
+  [[ ! -e /run/sshcommand/no-such-target ]] || flunk "the lock was created through a symlink"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  # a new lock file gives group and others no permission, whatever the umask
+  rm -rf /run/sshcommand
+  run bash -c 'umask 022 && exec sshcommand acl-add "$@"' _ "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_success
+  assert_equal "0 700" "$(stat -c '%u %a' /run/sshcommand)"
+  assert_equal "0 600" "$(stat -c '%u %a' "$(lock_file)")"
+}
+
+@test "(core) sshcommand acl-add (another user holding a lock file left from a searchable lock directory stops no command)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
+  create_test_key key_new
+  add_named_key present key_present
+  # a lock file made while the directory could be searched, opened by the user only for reading and locked
+  rm -rf /run/sshcommand
+  mkdir -m 0755 /run/sshcommand
+  touch "$(lock_file)"
+  chmod 0644 "$(lock_file)"
+  setsid runuser -u "$TEST_USER" -- flock -s "$(lock_file)" sleep 60 </dev/null >/dev/null 2>&1 &
+  BACKGROUND_PID=$!
+  wait_until lock_held
+  chmod 0700 /run/sshcommand
+
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-remove "$TEST_USER" present
+  assert_failure "$(lock_file_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  # once the file is removed, the lock the user holds is on a file no command opens
+  rm -f "$(lock_file)"
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-remove "$TEST_USER" present
+  assert_success
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_success
+  forced_line D new key_new >"$TEST_KEY_DIR/expected_keys"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys is not exactly the expected file"
+}
+
+# installs a shim for mkdir that, for /run/sshcommand, fails as on a read-only /run when $1 is fail, or makes it first and then fails as when another command made it first when $1 is race
+install_lock_mkdir_shim() {
+  local real
+  prepare_shim mkdir
+  real="$(shim_real mkdir)"
+  printf '#!/bin/sh\nreal=%q\nmode=%q\n' "$real" "$1" >/usr/local/bin/mkdir
+  # shellcheck disable=SC2016
+  cat >>/usr/local/bin/mkdir <<'SHIM'
+for last; do :; done
+if [ "$last" != /run/sshcommand ]; then
+  exec "$real" "$@"
+fi
+if [ "$mode" = race ]; then
+  "$real" "$@"
+  echo "mkdir: cannot create directory '/run/sshcommand': File exists" >&2
+else
+  echo "mkdir: cannot create directory '/run/sshcommand': Read-only file system" >&2
+fi
+exit 1
+SHIM
+  chmod 0755 /usr/local/bin/mkdir
+}
+
+@test "(core) sshcommand acl-add (a lock directory that cannot be made, or that another command makes first)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" id pids=()
+  create_test_key key_new
+  install_lock_mkdir_shim fail
+  run sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_failure "Unable to change the keys of ${TEST_USER}: /run/sshcommand is missing and cannot be created (mkdir: cannot create directory '/run/sshcommand': Read-only file system); sshcommand keeps its locks there, so /run must be writable by root"
+
+  install_lock_mkdir_shim race
+  run sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_success
+  assert_equal "0 700" "$(stat -c '%u %a' /run/sshcommand)"
+
+  # several commands that all find no lock directory at once
+  rm -f /usr/local/bin/mkdir
+  rm -rf /run/sshcommand
+  make_scratch_dir
+  for id in 1 2 3 4 5; do
+    create_test_key "key_$id"
+  done
+  for id in 1 2 3 4 5; do
+    start_sshcommand "$id" acl-add "$TEST_USER" "name-$id" "${TEST_KEY_DIR}/key_$id.pub"
+    pids+=("$STARTED_PID")
+  done
+  for id in 0 1 2 3 4; do
+    finish_sshcommand "${pids[$id]}"
+    echo "add $((id + 1)): status $STARTED_STATUS, stderr: $(cat "$SCRATCH_DIR/$((id + 1)).err")"
+    assert_equal 0 "$STARTED_STATUS"
+  done
+  for id in 1 2 3 4 5; do
+    grep -qF "NAME=\\\"name-$id\\\" " "$authorized_keys" || flunk "the key of name-$id is missing"
+  done
+  assert_equal 6 "$(wc -l <"$authorized_keys")"
+}
+
+@test "(core) sshcommand acl-add (flock missing, and the error of flock)" {
+  create_test_key key_new
+  FLOCK_BACKUP_DIR="$(mktemp -d /tmp/sshcommand-flock.XXXXXX)"
+  mv -T -- /usr/bin/flock "$FLOCK_BACKUP_DIR/flock"
+  run sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_failure "Unable to change the keys of ${TEST_USER}: flock is not installed; sshcommand needs it, from util-linux or busybox, to keep two commands from changing authorized_keys at the same time"
+  mv -T -- "$FLOCK_BACKUP_DIR/flock" /usr/bin/flock
+  rm -rf "$FLOCK_BACKUP_DIR"
+  FLOCK_BACKUP_DIR=""
+
+  prepare_shim flock
+  printf '#!/bin/sh\necho "flock: 9: Bad file descriptor" >&2\nexit 1\n' >/usr/local/bin/flock
+  chmod 0755 /usr/local/bin/flock
+  run env SSHCOMMAND_AS_USER_TIMEOUT=1 sshcommand acl-add "$TEST_USER" new "${TEST_KEY_DIR}/key_new.pub"
+  assert_failure "$(lock_error) (flock: flock: 9: Bad file descriptor)"
+}
+
+# runs acl-migrate with its step run as the user replaced by one that answers $1, stopped after 10 s
+run_migrate_answer() {
+  # shellcheck disable=SC2016
+  run timeout 10 bash -c 'source /usr/local/bin/sshcommand && fn-run-as-user() { printf "%s" "$answer"; } && sshcommand-acl-migrate "$1"' _ "$TEST_USER"
+  echo "answer $(printf '%q' "$answer"): status $status, output: $output"
+}
+
+@test "(core) sshcommand acl-migrate (a malformed answer is an error, and never keeps it running)" {
+  local answer authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" i numbers=""
+  create_test_key key_b
+  forced_line B name-b key_b >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  for ((i = 1; i <= 99; i++)); do
+    numbers+=" $i"
+  done
+  export answer
+  for answer in E $'k 1 1\nE' $'K 1 1\ne' $'k 1 1\nk 1 2\ne' $'k 1 1 2\ne' $'k 2 1\ne' $'k 01 1\ne' $'k 1 08\ne' $'k 1 0\ne' $'k 0\ne' $'k 1\ne' \
+    $'k 1234567890 1\ne' "k 101$numbers"$'\ne' "k 100$numbers 100 101"$'\ne' $'k 1 1e' $'k 1 1\n\ne'; do
+    run_migrate_answer
+    assert_failure "$(migrate_error)"
+  done
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+
+  # well-formed answers are read as before
+  answer="e"
+  run_migrate_answer
+  assert_success "$(migrated_summary 0)"
+  answer=$'m 2 1 3\nk 101'"$numbers 100"$'\ne'
+  run_migrate_answer
+  assert_success "$(migrate_warning k "lines $(seq -s ', ' 1 100) ... and 1 more")"$'\n'"$(migrated_summary 2)"
+}
+
+@test "(core) sshcommand acl-migrate (root reads at most 64 KiB of the answer)" {
+  local real
+  add_named_key good key_good
+  make_scratch_dir
+  # head run by root records its arguments and does its work
+  prepare_shim head
+  real="$(shim_real head)"
+  printf '#!/bin/sh\nif [ "$(id -u)" = 0 ]; then printf "%%s\\n" "$*" >>%q; fi\nexec %q "$@"\n' "$SCRATCH_DIR/head-args" "$real" >/usr/local/bin/head
+  chmod 0755 /usr/local/bin/head
+  run_migrate
+  assert_success "$(migrated_summary 0)"
+  grep -qxF -- "-c 65536" "$SCRATCH_DIR/head-args" || flunk "root did not read the answer through head -c 65536; head was run by root with: $(cat "$SCRATCH_DIR/head-args" 2>/dev/null)"
+}
+
+@test "(core) sshcommand acl-migrate (an answer longer than root reads is an error)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" real
+  create_test_key key_b
+  forced_line B name-b key_b >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  # awk run as the test user answers with 66,000 bytes of well-formed records, more than the 65,536 root keeps
+  prepare_shim awk
+  real="$(shim_real awk)"
+  printf '#!/bin/sh\nif [ "$(id -u)" = 0 ]; then exec %q "$@"; fi\ni=0\nwhile [ "$i" -lt 11000 ]; do echo "k 1 1"; i=$((i + 1)); done\n' "$real" >/usr/local/bin/awk
+  chmod 0755 /usr/local/bin/awk
+  run_migrate
+  assert_failure "$(migrate_error)"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
 }
