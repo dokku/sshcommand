@@ -586,11 +586,21 @@ fn-allowed-keys-error() {
 }
 
 fn-name-pattern() {
-  declare desc="Prints the basic regular expression matching the authorized_keys lines acl-add writes for the given name, or with the form legacy the lines versions before 0.2.0 wrote with the name unquoted, escaping the optional sed delimiter; fails when the name contains a newline, or for the form legacy starts with a backslash and a quote"
+  declare desc="Prints the basic regular expression matching the authorized_keys lines acl-add writes for the given name; with the form anycase, those lines with the command keyword in any case and a fingerprint without quotes or backslashes; with the form options, the lines whose options field holds such a command option after spaces, tabs or other options; with the form legacy, the lines versions before 0.2.0 wrote with the name unquoted; escaping the optional sed delimiter; fails when the name contains a newline, or for the form legacy starts with a backslash and a quote"
   declare l_name="$1" l_delimiter="$2" l_form="${3:-quoted}"
   local l_escaped l_suffix
 
   l_escaped="$(fn-escape-bre "$l_name" "$l_delimiter")" || return 1
+  if [ "$l_form" = options ]; then
+    # the options are read with the shared grammar, and the fingerprint holds no quote or backslash, so the name is always read inside the command option, as list reads it
+    fn-key-options-pattern "\"FINGERPRINT=[^ \"\\\\][^ \"\\\\]* NAME=\\\\\"$l_escaped\\\\\" "
+    return 0
+  fi
+  if [ "$l_form" = anycase ]; then
+    # also finds lines whose options a name stored by an older version broke; the fingerprint holds no quote or backslash, so the name is never taken from the value of another option
+    printf '%s' "^[Cc][Oo][Mm][Mm][Aa][Nn][Dd]=\"FINGERPRINT=[^ \"\\\\][^ \"\\\\]* NAME=\\\\\"$l_escaped\\\\\" "
+    return 0
+  fi
   if [ "$l_form" != legacy ]; then
     # the name ends at the first \" followed by a space; acl-add refuses quotes and backslashes in names, but a name containing \" and a space stored by an older version is also matched by the shorter name before it
     printf '%s' "^command=\"FINGERPRINT=[^ ][^ ]* NAME=\\\\\"$l_escaped\\\\\" "
@@ -677,12 +687,12 @@ fn-key-options-part() {
   esac
 }
 
-fn-key-options-pattern() {
-  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line that is not a comment, an options field that holds an option, by default command, whose value starts with the optional regex, by default a quote and FINGERPRINT=, and the spaces and tabs after it; the option keyword is matched in any case, as sshd reads it; the regex must start at the opening quote and end at a character that is not a backslash"
-  declare l_start="${1:-\"FINGERPRINT=}" l_option="${2:-command}"
+fn-key-options-prefix() {
+  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line that is not a comment, the spaces, tabs and options before an option, by default command, and its keyword in any case, as sshd reads it, with the equals sign"
+  declare l_option="${1:-command}"
   # the case of the keyword is changed in the C locale, as sshd compares it, so a locale such as tr_TR never maps i to another letter
   local LC_ALL=C
-  local l_char l_index l_keyword="" l_prefix l_quoted l_quoted_value l_suffix l_unquoted l_unquoted_commas
+  local l_char l_index l_keyword="" l_prefix l_quoted l_unquoted
 
   for ((l_index = 0; l_index < ${#l_option}; l_index++)); do
     l_char="${l_option:l_index:1}"
@@ -690,25 +700,42 @@ fn-key-options-pattern() {
   done
 
   # spaces and tabs are written % below
-  l_quoted_value="$(fn-key-options-part quoted-value)"
-  l_quoted="\"$l_quoted_value\""
+  l_quoted="\"$(fn-key-options-part quoted-value)\""
   l_unquoted="$(fn-key-options-part unquoted)"
-  l_unquoted_commas="$(fn-key-options-part unquoted-commas)"
   # sshd skips a line whose first byte after spaces and tabs is #, so the first option never starts with one; it never starts with a backslash either, since no option sshd knows does
   l_prefix="^[%]*\\(\\([^%#\",\\\\]$l_unquoted\\)\\{0,1\\}\\($l_quoted$l_unquoted\\)*,\\($l_unquoted\\($l_quoted$l_unquoted\\)*,\\)*\\)\\{0,1\\}$l_keyword="
-  l_suffix="$l_quoted_value\"$l_unquoted_commas\\($l_quoted$l_unquoted_commas\\)*[%][%]*"
+  printf '%s' "${l_prefix//%/$' \t'}"
+}
+
+fn-key-options-pattern() {
+  declare desc="Prints the basic regular expression matching, from the start of an authorized_keys line that is not a comment, an options field that holds an option, by default command, whose value starts with the optional regex, by default a quote and FINGERPRINT=, and the spaces and tabs after it; the option keyword is matched in any case, as sshd reads it; the regex must start at the opening quote and end at a character that is not a backslash, or with the third argument closed, end at the closing quote of the value"
+  declare l_start="${1:-\"FINGERPRINT=}" l_option="${2:-command}" l_end="$3"
+  local l_prefix l_quoted_value l_suffix l_unquoted_commas
+
+  l_prefix="$(fn-key-options-prefix "$l_option")"
+  # spaces and tabs are written % below
+  l_quoted_value="$(fn-key-options-part quoted-value)"
+  l_unquoted_commas="$(fn-key-options-part unquoted-commas)"
+  l_suffix="$l_unquoted_commas\\(\"$l_quoted_value\"$l_unquoted_commas\\)*[%][%]*"
+  if [ "$l_end" != closed ]; then
+    l_suffix="$l_quoted_value\"$l_suffix"
+  fi
   # only the fixed parts have % replaced, so the caller's regex is used as given
-  printf '%s' "${l_prefix//%/$' \t'}$l_start${l_suffix//%/$' \t'}"
+  printf '%s' "$l_prefix$l_start${l_suffix//%/$' \t'}"
 }
 
 fn-stored-fingerprint-pattern() {
-  declare desc="Prints the basic regular expression matching an authorized_keys line that stores a fingerprint, given as the regex of fn-fingerprint-literal-pattern, in the form: command, at the start of a command option in the options field; start, at the start of a command option at the very start of the line; environment, at the start of an environment option in the options field"
+  declare desc="Prints the basic regular expression matching an authorized_keys line that stores a fingerprint, given as the regex of fn-fingerprint-literal-pattern, in the form: command, at the start of a command option in the options field; start, at the start of a command option at the very start of the line; environment, at the start of an environment option in the options field; environment-closed, as the whole value of an environment option after FINGERPRINT=, ended by its closing quote instead of a space"
   declare l_form="$1" l_literal="$2"
 
   # a key comment or the quoted value of another option is never read, so the key submitter cannot make a line match
   case "$l_form" in
     command | environment)
       fn-key-options-pattern "$l_literal" "$l_form"
+      ;;
+    environment-closed)
+      # the literal ends with the space after the fingerprint, which the closing quote replaces
+      fn-key-options-pattern "${l_literal% }\"" environment closed
       ;;
     start)
       # also finds lines whose options a name with a quote in it, stored by an older version, broke; sshd reads the option keyword in any case
@@ -721,23 +748,41 @@ fn-stored-fingerprint-pattern() {
 }
 
 fn-key-list-script() {
-  declare desc="Prints the sed script that prints, for each authorized_keys line starting with command=\"FINGERPRINT=, its line number and then x when list cannot read it, or q for a quoted name or l for an unquoted one, the fingerprint, the name, the options after the command option with their leading comma, the space or tab after the options and the rest of the line, which is never empty, each on its own line"
-  local l_line l_quoted_value l_unquoted_commas
+  declare desc="Prints the sed script that prints, for each authorized_keys line whose options field holds a command option starting with FINGERPRINT=, or that starts with such an option whose options cannot be read, its line number and then x when list cannot read it, or q for a quoted name or l for an unquoted one, the fingerprint, the name, the options after the command option with their leading comma, the space or tab after the options, the rest of the line, which is never empty, and the line up to and including the command keyword and its equals sign, each on its own line; and for any other line that stores a fingerprint at the start of an environment option, its line number and v"
+  local l_line l_prefix l_quoted_value l_unquoted_commas
 
   l_quoted_value="$(fn-key-options-part quoted-value)"
   l_unquoted_commas="$(fn-key-options-part unquoted-commas)"
+  # the spaces, tabs and options before the command option and its keyword in any case, which the line read is made to start with command= instead of
+  l_prefix="$(fn-key-options-prefix)"
   # \1 is the command option's value, \3 the options after it, \8 the space or tab that ends the options field and \9 the rest of the line, which must hold the key;
   # a quote-aware value ends where sshd ends it, so nothing from the key or its comment is read as a field
   l_line="^command=\"\\($l_quoted_value\\)\"\\(,$l_unquoted_commas\\(\"$l_quoted_value\"$l_unquoted_commas\\)*\\)\\{0,1\\}\\([%]\\)[%]*\\([^%].*\\)\$"
   l_line="${l_line//%/$' \t'}"
 
   # the quoted name ends at the last \" followed by a space and a backtick, the start of the forced command, as acl-add writes it;
-  # the unquoted name ends where the legacy pattern of fn-name-pattern ends it, before the forced command that versions before 0.2.0 wrote at the end of the value
+  # the unquoted name ends where the legacy pattern of fn-name-pattern ends it, before the forced command that versions before 0.2.0 wrote at the end of the value;
+  # a t without a label would start the next line, so the flag the first substitution sets is cleared by branching to the line after it;
+  # the lines acl-add writes start with command=, so the cheap addresses come first and those lines are never matched against the whole options grammar
   # shellcheck disable=SC2016
   printf '%s\n' \
-    '/^command="FINGERPRINT=/!d' \
+    '/FINGERPRINT=/!d' \
+    '/^command="FINGERPRINT=/b line' \
+    '/[Cc][Oo][Mm][Mm][Aa][Nn][Dd]="FINGERPRINT=/{' \
+    "/$(fn-key-options-pattern)/b line" \
+    '/^[Cc][Oo][Mm][Mm][Aa][Nn][Dd]="FINGERPRINT=/b line' \
+    '}' \
+    "/$(fn-key-options-pattern '"FINGERPRINT=' environment)/{" \
+    '=' \
+    's/.*/v/p' \
+    '}' \
+    'd' \
+    ':line' \
     '=' \
     'h' \
+    "/^command=/!s/$l_prefix/command=/" \
+    't parse' \
+    ':parse' \
     "s/$l_line/\\1/" \
     't value' \
     's/.*/x/p' \
@@ -752,7 +797,12 @@ fn-key-list-script() {
     ':fields' \
     'p' \
     'g' \
+    "/^command=/!s/$l_prefix/command=/" \
     "s/$l_line/\\3\\n\\8\\n\\9/" \
+    'p' \
+    'g' \
+    's/^command=.*/command=/' \
+    "s/^\\(${l_prefix#^}\\).*\$/\\1/" \
     'p'
 }
 
@@ -1317,6 +1367,10 @@ fn-migrate-script() {
   # lines sshd skips, comments and blank lines, also with a carriage return, are not reported
   l_classify+="\\$d^command=\"FINGERPRINT=${d}{=;s/.*/x/p;b"$'\n}\n'
   l_classify+="\\$d$(fn-key-options-pattern)${d}{=;s/.*/o/p;b"$'\n}\n'
+  # a FINGERPRINT= command whose options cannot be read, with the keyword in another case, and a fingerprint at the start of an environment option of a line whose command option is another one;
+  # a line with such an environment option and no command option is reported below as a key without one
+  l_classify+="\\$d^[Cc][Oo][Mm][Mm][Aa][Nn][Dd]=\"FINGERPRINT=${d}{=;s/.*/x/p;b"$'\n}\n'
+  l_classify+="\\$d$(fn-key-options-pattern '"FINGERPRINT=' environment)${d}{"$'\n'"\\$d$(fn-key-options-pattern '"')${d}{=;s/.*/v/p;b"$'\n}\n}\n'
   l_classify+="\\$d^[$l_blank]*#${d}b"$'\n'
   l_classify+="\\$d^[$l_blank]*"$'\r'"\\{0,1\\}\$${d}b"$'\n'
   l_classify+="\\$d$(fn-key-options-pattern '"')${d}b"$'\n'
@@ -1433,7 +1487,7 @@ sshcommand-create() {
 sshcommand-acl-add() {
   declare desc="Adds named SSH key to user from STDIN or argument"
   declare USER="$1" NAME="$2" KEY_FILE="$3"
-  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_allowed_error l_duplicate l_key l_literal l_parsed l_patterns
+  local ALLOWED_KEYS ERROR_MESSAGE FINGERPRINT FORCED_COMMAND KEY KEY_FILE KEY_PATTERN KEY_PREFIX LEGACY_PATTERN NAME_PATTERN USERHOME l_allowed_error l_duplicate l_form l_key l_literal l_parsed l_patterns
 
   if [[ -z "$USER" ]] || [[ -z "$NAME" ]]; then
     log-fail "Usage: sshcommand acl-add" "$(fn-args "sshcommand-acl-add")"
@@ -1466,7 +1520,7 @@ sshcommand-acl-add() {
   fn-lock-keys "$USER"
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   if [[ "$SSHCOMMAND_CHECK_DUPLICATE_NAME" == "true" ]] && NAME_PATTERN="$(fn-name-pattern "$NAME")"; then
-    l_patterns=("$NAME_PATTERN")
+    l_patterns=("$NAME_PATTERN" "$(fn-name-pattern "$NAME" "" anycase)" "$(fn-name-pattern "$NAME" "" options)")
     if LEGACY_PATTERN="$(fn-name-pattern "$NAME" "" legacy)"; then
       l_patterns+=("$LEGACY_PATTERN")
     fi
@@ -1490,8 +1544,12 @@ sshcommand-acl-add() {
     if ! l_parsed="$(fn-fingerprint-parse "$FINGERPRINT")" || ! l_literal="$(fn-fingerprint-literal-pattern "${l_parsed%%$'\n'*}" "${l_parsed#*$'\n'}")"; then
       log-fail "Unable to check for a duplicate key: ssh-keygen printed the fingerprint $FINGERPRINT in an unknown form"
     fi
-    # only the FINGERPRINT= value at the start of a command option is compared, never a key comment
-    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "$(fn-stored-fingerprint-pattern command "$l_literal")" "$(fn-stored-fingerprint-pattern start "$l_literal")")" || log-fail "$ERROR_MESSAGE"
+    # only the FINGERPRINT= value at the start of a command or environment option is compared, as acl-remove-by-fingerprint reads it, never a key comment
+    l_patterns=()
+    for l_form in command start environment environment-closed; do
+      l_patterns+=("$(fn-stored-fingerprint-pattern "$l_form" "$l_literal")")
+    done
+    l_duplicate="$(fn-authorized-keys-match "$USER" "$USERHOME" regex "${l_patterns[@]}")" || log-fail "$ERROR_MESSAGE"
     if [ "$l_duplicate" = dup ]; then
       log-fail "Duplicate ssh public key specified"
     fi
@@ -1526,11 +1584,14 @@ sshcommand-acl-remove() {
 
   # a name with a newline can never be on an authorized_keys line, so there is nothing to remove
   NAME_PATTERN="$(fn-name-pattern "$NAME" /)" || return 0
-  l_sed_args=(-e "/$NAME_PATTERN/d")
+  l_sed_args=(-e "/$NAME_PATTERN/d" -e "/$(fn-name-pattern "$NAME" / anycase)/d")
   # keys added before 0.2.0 hold the name unquoted
   if LEGACY_PATTERN="$(fn-name-pattern "$NAME" / legacy)"; then
     l_sed_args+=(-e "/$LEGACY_PATTERN/d")
   fi
+  # a line acl-add wrote only matches the options-aware pattern when it matches the first, and every line it matches holds NAME=\",
+  # so only the other lines are read with the whole options grammar
+  l_sed_args+=(-e '/^command="FINGERPRINT=/b' -e '/NAME=\\"/!b' -e "/$(fn-name-pattern "$NAME" / options)/d")
 
   ERROR_MESSAGE="$(fn-authorized-keys-error "$USER" "$USERHOME")"
   # sed writes a new copy of the file and renames it, so the lock keeps an add or removal of another command from being lost
@@ -1562,7 +1623,7 @@ sshcommand-acl-remove-by-fingerprint() {
   # only at the start of a command or environment option, never in a key comment
   l_literal="$(fn-fingerprint-literal-pattern "$l_algorithm" "$FINGERPRINT")"
   l_sed_literal="$(fn-fingerprint-literal-pattern "$l_algorithm" "$FINGERPRINT" /)"
-  for l_form in command start environment; do
+  for l_form in command start environment environment-closed; do
     l_check_patterns+=("$(fn-stored-fingerprint-pattern "$l_form" "$l_literal")")
     l_sed_args+=(-e "/$(fn-stored-fingerprint-pattern "$l_form" "$l_sed_literal")/d")
   done
@@ -1664,8 +1725,8 @@ sshcommand-acl-migrate() {
       { count[\$0]++; if (count[\$0] <= 100) numbers[\$0] = numbers[\$0] \" \" number; number = \"\" }
       END {
         if (!done) exit 1
-        split(\"h m M p r u x o k\", codes, \" \")
-        for (i = 1; i <= 9; i++) if (count[codes[i]]) print codes[i], count[codes[i]] numbers[codes[i]]
+        split(\"h m M p r u x o v k\", codes, \" \")
+        for (i = 1; i <= 10; i++) if (count[codes[i]]) print codes[i], count[codes[i]] numbers[codes[i]]
       }
     ")" || exit 1
     migrated=0
@@ -1716,7 +1777,7 @@ EOF
   # nocasematch would let an upper-case code or end record through the check, and the records are taken apart case-sensitively, so it is off until the report is read;
   # each record is a code, a count and 1 to 100 line numbers, none starting with 0, so bash never reads one as octal
   shopt -u nocasematch
-  l_protocol=$'^(([hmMpruxok]) [1-9][0-9]{0,8}( [1-9][0-9]{0,8}){1,100}\n)*e$'
+  l_protocol=$'^(([hmMpruxovk]) [1-9][0-9]{0,8}( [1-9][0-9]{0,8}){1,100}\n)*e$'
   if [[ ! "$l_output" =~ $l_protocol ]]; then
     log-fail "$l_error"
   fi
@@ -1780,7 +1841,9 @@ EOF
     elif [ "$l_code" = x ]; then
       l_text="a FINGERPRINT= command acl-migrate does not recognise, such as one edited by hand; left as it is, check it, then remove the key and add it again"
     elif [ "$l_code" = o ]; then
-      l_text="a FINGERPRINT= command after other options or spaces; left as it is, check it, then remove the key and add it again"
+      l_text="a FINGERPRINT= command after other options or spaces, or with command= in another case; left as it is, check it, then remove the key and add it again"
+    elif [ "$l_code" = v ]; then
+      l_text="a fingerprint in an environment option of a line whose command= option is not a FINGERPRINT= command, which list does not show; left as it is, check it, then remove the key with acl-remove-by-fingerprint or edit the line by hand"
     else
       l_text="no command= option, so a key there is not restricted to the command in ~/.sshcommand; remove the line, or remove it and add the key with acl-add"
     fi
@@ -1796,7 +1859,7 @@ EOF
 sshcommand-list() {
   declare desc="Lists SSH keys by user, an optional name and a optional output format (JSON)"
   declare userhome USER="$1" NAME="$2" OUTPUT_TYPE="${3:-$2}"
-  local l_count=0 l_dir l_error l_file l_fingerprint l_form l_json="" l_lines=() l_max_bytes=16777216 l_name l_number l_options l_parsed l_rest l_script l_size l_space l_state l_statuses=""
+  local l_before l_count=0 l_dir l_error l_file l_fingerprint l_form l_json="" l_lines=() l_max_bytes=16777216 l_name l_number l_options l_parsed l_rest l_script l_size l_space l_state l_statuses=""
   local l_cut_out l_file_in l_file_out l_parse_in l_size_in l_state_out l_verified l_verify_in
   [[ -z "$USER" ]] && log-fail "Usage: sshcommand list" "$(fn-args "sshcommand-list")"
   SSHCOMMAND_IGNORE_LIST_WARNINGS="${SSHCOMMAND_IGNORE_LIST_WARNINGS:-false}"
@@ -1881,13 +1944,20 @@ sshcommand-list() {
 
   # each field is on its own line, as no line of the file holds a newline
   while IFS= read -r l_number && IFS= read -r l_form; do
+    if [ "$l_form" = v ]; then
+      log-warn "$l_file line $l_number stores a fingerprint in an environment option, not in a FINGERPRINT= command, so list does not show it; remove its key with acl-remove-by-fingerprint or edit the line by hand"
+      continue
+    fi
     if [ "$l_form" != x ]; then
-      { IFS= read -r l_fingerprint && IFS= read -r l_name && IFS= read -r l_options && IFS= read -r l_space && IFS= read -r l_rest; } || log-fail "Unable to read $l_file"
-      # an unquoted name is only listed where acl-remove matches it: options exactly as versions before 0.2.0 wrote them, then a space, and no \" at the start of the name
+      { IFS= read -r l_fingerprint && IFS= read -r l_name && IFS= read -r l_options && IFS= read -r l_space && IFS= read -r l_rest && IFS= read -r l_before; } || log-fail "Unable to read $l_file"
+      # an unquoted name is only listed where acl-remove matches it: at the very start of the line, options exactly as versions before 0.2.0 wrote them, then a space, and no \" at the start of the name;
+      # after spaces, tabs or other options, or with the keyword in another case, acl-remove only matches a fingerprint without quotes or backslashes
       # a carriage return alone, from a CRLF line, is not a key
       if [ "$l_rest" = $'\r' ]; then
         l_form=x
-      elif [ "$l_form" = l ] && { [ "$l_options" != ",no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding" ] || [ "$l_space" != " " ] || [[ "$l_name" == '\"'* ]]; }; then
+      elif [ "$l_form" = l ] && { [ "$l_before" != command= ] || [ "$l_options" != ",no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding" ] || [ "$l_space" != " " ] || [[ "$l_name" == '\"'* ]]; }; then
+        l_form=x
+      elif [ "${l_before,,}" != command= ] && [[ "$l_fingerprint" == *[\"\\]* ]]; then
         l_form=x
       fi
     fi
@@ -1900,7 +1970,15 @@ sshcommand-list() {
     if [[ -n "$NAME" ]] && ! [ "$l_name" = "$NAME" ]; then
       continue
     fi
+    # the options are the ones before the command option, without the spaces and tabs before them, then the ones after it, as sshd reads them in that order
     l_options="${l_options#,}"
+    l_before="${l_before:0:${#l_before}-8}"
+    l_before="${l_before#"${l_before%%[!$' \t']*}"}"
+    if [[ -n "$l_before" ]] && [[ -n "$l_options" ]]; then
+      l_options="$l_before$l_options"
+    elif [[ -n "$l_before" ]]; then
+      l_options="${l_before%,}"
+    fi
     l_count=$((l_count + 1))
     l_lines+=("$l_fingerprint NAME=\"$l_name\" SSHCOMMAND_ALLOWED_KEYS=\"$l_options\"")
     l_json+="$l_fingerprint"$'\n'"$l_name"$'\n'"$l_options"$'\n'"$l_rest"$'\n'
