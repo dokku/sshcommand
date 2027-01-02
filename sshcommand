@@ -985,6 +985,139 @@ fn-move-aside-error() {
   printf '%s\n' "Unable to use $l_path for $l_user: it must be $l_required (a symlink to one is followed), and create does not change the owner of anything in the home. As root, move it aside with: $l_command (if that name exists, pick another); then run create again, which makes a new one as $l_user, inspect the old one and add the keys you still trust with: sshcommand acl-add $(printf '%q' "$l_user") <NAME> <KEY_FILE>"
 }
 
+fn-refuse-unsafe-home-path() {
+  declare desc="Fails unless every directory the kernel passes through to reach the directory that holds the home directory, following symlinks, is owned by root and not writable by group or others"
+  declare l_user="$1" l_userhome="$2"
+  local l_dir=/ l_hops=0 l_next l_part l_parts=() l_stat l_target l_target_parts
+
+  # each name is looked up in a directory that only root can change, so no other user can swap a directory, a symlink or the home itself for something else before create runs mkdir and chown -h there as root;
+  # the walk stops at the first missing directory, which only root can create
+  IFS=/ read -r -a l_parts <<<"${l_userhome%/*}"
+  l_next=/
+  while true; do
+    if [[ -n "$l_next" ]]; then
+      l_stat="$(stat -c '%u %a' -- "$l_next")" || log-fail "Unable to check $l_next on the path of the home directory of $l_user"
+      # a POSIX ACL that lets a user write shows as group write in the mode
+      if [[ "${l_stat%% *}" != 0 ]] || (((8#${l_stat#* } & 8#022) != 0)); then
+        log-fail "Unable to use $l_userhome as the home directory of $l_user: $l_next on its path must be owned by root and not writable by group or others, or another user could redirect what create does there as root; fix $l_next as root, or set another home directory with usermod -d"
+      fi
+      l_dir="$l_next"
+      l_next=""
+    fi
+    if [[ "${#l_parts[@]}" -eq 0 ]]; then
+      break
+    fi
+    l_part="${l_parts[0]}"
+    l_parts=("${l_parts[@]:1}")
+    if [[ -z "$l_part" ]] || [ "$l_part" = . ]; then
+      continue
+    elif [ "$l_part" = .. ]; then
+      # the current directory is a real directory and its parents were checked on the way
+      l_dir="${l_dir%/*}"
+      l_dir="${l_dir:-/}"
+      continue
+    fi
+    l_part="${l_dir%/}/$l_part"
+    if [[ -L "$l_part" ]]; then
+      l_hops=$((l_hops + 1))
+      if [[ "$l_hops" -gt 40 ]]; then
+        log-fail "Unable to use $l_userhome as the home directory of $l_user: its path passes through more than 40 symlinks"
+      fi
+      # the x keeps trailing newlines of the target
+      l_target="$(readlink "$l_part" && echo x)" || log-fail "Unable to check $l_part on the path of the home directory of $l_user"
+      l_target="${l_target%$'\n'x}"
+      l_target_parts=()
+      IFS=/ read -r -d '' -a l_target_parts < <(printf '%s' "$l_target") || true
+      l_parts=("${l_target_parts[@]}" "${l_parts[@]}")
+      if [[ "$l_target" == /* ]]; then
+        l_next=/
+      fi
+    elif [[ -d "$l_part" ]]; then
+      l_next="$l_part"
+    else
+      break
+    fi
+  done
+}
+
+fn-refuse-shared-home() {
+  declare desc="Fails when the home directory exists and is not a directory, is a directory sshd needs owned by root, or looks like a directory shared with root or other users, since create gives the home directory to the user"
+  declare l_user="$1" l_userhome="$2"
+  local l_chown l_dir l_done=false l_entry l_owner l_shared_error l_status l_uid l_user_uid
+  local -A l_seen=()
+
+  # create makes a missing home, and chown -h changes only a symlink itself
+  if [[ -L "$l_userhome" ]] || [[ ! -e "$l_userhome" ]]; then
+    return 0
+  fi
+  if [[ ! -d "$l_userhome" ]]; then
+    log-fail "Unable to use $l_userhome as the home directory of $l_user: it is not a directory; set a dedicated home directory with usermod -d"
+  fi
+
+  l_user_uid="$(id -u "$l_user")" || log-fail "Unable to find the uid of $l_user"
+  l_owner="$(stat -c %u -- "$l_userhome")" || log-fail "Unable to check the home directory $l_userhome of $l_user"
+  if [ "$l_owner" = "$l_user_uid" ]; then
+    return 0
+  fi
+  l_chown="$(printf 'chown -h %q %q' "$l_user" "$l_userhome")"
+
+  if [ "$l_owner" != 0 ]; then
+    if l_entry="$(getent passwd "$l_owner")"; then
+      log-fail "Unable to use $l_userhome as the home directory of $l_user: it is owned by ${l_entry%%:*}, another user, maybe because a deleted user's uid was reused; set another home directory with usermod -d, or once you have checked what is in it, run as root: $l_chown"
+    else
+      l_status=$?
+    fi
+    if [ "$l_status" != 2 ]; then
+      log-fail "Unable to find out whether uid $l_owner, the owner of $l_userhome, is a user on this system"
+    fi
+  fi
+
+  for l_dir in /var/empty /run/sshd /usr/share/empty.sshd; do
+    if [[ "$l_userhome" -ef "$l_dir" ]]; then
+      log-fail "Unable to use $l_userhome as the home directory of $l_user: it is $l_dir, which sshd needs owned by root; set a dedicated home directory with usermod -d"
+    fi
+  done
+
+  l_status="$(stat -c %a -- "$l_userhome")" || log-fail "Unable to check the home directory $l_userhome of $l_user"
+  if (((8#$l_status & 8#022) != 0)); then
+    log-fail "Unable to use $l_userhome as the home directory of $l_user: it is not owned by $l_user and is writable by group or others, so it looks like a shared directory; set a dedicated home directory with usermod -d, or if it is meant to be the home of $l_user, run as root: $l_chown && chmod go-w $(printf '%q' "$l_userhome")"
+  fi
+
+  # a uid with no passwd entry is left from a deleted user, as after a dokku purge, and what it left in the home is not looked at
+  if [ "$l_owner" != 0 ]; then
+    return 0
+  fi
+
+  l_shared_error="Unable to use $l_userhome as the home directory of $l_user: it is owned by root and holds files of root or of other users (a deleted user's uid may have been reused), so it looks like a shared directory; set a dedicated home directory with usermod -d, or if it is meant to be the home of $l_user, check what is in it and run as root: $l_chown"
+  # the owners of the entries directly inside, except the user's and a root-owned lost+found, are read one by one, and the scan stops at the first that is root or an existing user;
+  # the end line comes only after find succeeded, so a failed find is never read as a home with nothing in it
+  while IFS= read -r l_uid; do
+    if [ "$l_uid" = end ]; then
+      l_done=true
+      break
+    fi
+    if [[ -n "${l_seen[$l_uid]:-}" ]]; then
+      continue
+    fi
+    l_seen[$l_uid]=1
+    # root counts as a user even where its passwd entry cannot be found
+    if [ "$l_uid" = 0 ]; then
+      log-fail "$l_shared_error"
+    fi
+    if getent passwd "$l_uid" >/dev/null; then
+      log-fail "$l_shared_error"
+    else
+      l_status=$?
+    fi
+    if [ "$l_status" != 2 ]; then
+      log-fail "Unable to find out whether uid $l_uid, the owner of a file in $l_userhome, is a user on this system"
+    fi
+  done < <(find "$l_userhome" -mindepth 1 -maxdepth 1 ! -user "$l_user_uid" ! \( -name lost+found -type d -user 0 \) -exec stat -c %u -- {} + && echo end)
+  if [ "$l_done" != true ]; then
+    log-fail "Unable to check the home directory $l_userhome of $l_user"
+  fi
+}
+
 fn-forced-command() {
   declare desc="Prints the forced command text that follows the key name: statements that turn off pathname expansion and export FINGERPRINT and NAME, then the command substitution that outputs the user's .sshcommand, or false when it cannot be read or holds no command"
   declare l_userhome="$1" l_action="${2:-add a key}"
@@ -1212,7 +1345,7 @@ log-verbose() {
 sshcommand-create() {
   declare desc="Creates a local system user and installs sshcommand skeleton"
   declare USER="$1" COMMAND="$2"
-  local ERROR_MESSAGE USERHOME l_owner_check l_replace_script
+  local ERROR_MESSAGE USERHOME l_mode l_owner_check l_parent l_replace_script l_umask
 
   if [[ -z "$USER" ]] || [[ -z "${COMMAND//[[:space:]]/}" ]]; then
     log-fail "Usage: sshcommand create" "$(fn-args "sshcommand-create")"
@@ -1227,8 +1360,23 @@ sshcommand-create() {
 
   USERHOME="$(fn-user-home "$USER")" || exit 1
   fn-refuse-dotdot-home "$USER" "$USERHOME"
+  if [ "$USERHOME" = / ]; then
+    log-fail "Unable to use / as the home directory of $USER: create gives the home directory to the user; set a dedicated home directory with usermod -d"
+  fi
+  fn-refuse-unsafe-home-path "$USER" "$USERHOME"
+  fn-refuse-shared-home "$USER" "$USERHOME"
   if [[ ! -e "$USERHOME" ]] && [[ ! -L "$USERHOME" ]]; then
-    mkdir -p "$USERHOME"
+    # directories create makes get no write permission for group or others, whatever root's umask: new parents are 0755, so the user can reach its home,
+    # and the home gets the stricter of root's umask and 022; the path is checked again once the parents exist, since a default ACL of the directory above can make them writable by others
+    l_umask="$(printf '%04o' $((8#$(umask) | 8#022)))"
+    l_parent="${USERHOME%/*}"
+    (umask 022 && mkdir -p -- "${l_parent:-/}")
+    fn-refuse-unsafe-home-path "$USER" "$USERHOME"
+    (umask "$l_umask" && mkdir -- "$USERHOME")
+    # a default ACL of the parent can give the new home more access than the umask allows, so the bits the umask masks are removed, and none is added;
+    # this limits only the home's own access bits: a default ACL the home inherited still passes to what the user creates in it
+    l_mode="$(stat -c %a -- "$USERHOME")" || log-fail "Unable to check the new home directory $USERHOME of $USER"
+    chmod "$(printf '%04o' $((8#$l_mode & ~8#$l_umask)))" -- "$USERHOME"
   fi
   # only the home directory itself changes owner, and a symlinked home directory is not followed;
   # a recursive chown as root would give the user any file it hard-linked into its home

@@ -20,6 +20,12 @@ setup() {
   EXTRA_PIDS=()
   # move_flock_aside sets this to the directory holding flock; teardown puts it back
   FLOCK_BACKUP_DIR=""
+  # make_root_base sets this to a directory only root can change; teardown removes it
+  ROOT_BASE=""
+  # the test with a home of / sets this to the owner of / before create runs; teardown gives / back and removes what create made there
+  SLASH_OWNER=""
+  # a test that makes a privilege separation directory of sshd adds it here; teardown removes it
+  MADE_DIRS=()
   create_user
   create_test_key "$TEST_KEY_NAME"
 }
@@ -77,10 +83,20 @@ teardown() {
   fi
   delete_user
   delete_test_keys
-  rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig" "$TTY_PROBE" "$LINKED_FILE" "$LINKED_DIR"
+  rm -rf "$TARGET_DIR" "${TARGET_DIR}.orig" "$TTY_PROBE" "$LINKED_FILE" "$LINKED_DIR" "$TMP_HOME"
   if [[ -n "$SCRATCH_DIR" ]]; then
     rm -rf "$SCRATCH_DIR"
   fi
+  if [[ -n "$ROOT_BASE" ]]; then
+    rm -rf "$ROOT_BASE"
+  fi
+  if [[ -n "$SLASH_OWNER" ]]; then
+    restore_slash
+  fi
+  local made_dir
+  for made_dir in "${MADE_DIRS[@]}"; do
+    rm -rf "$made_dir"
+  done
 }
 
 # ends the process group of BACKGROUND_PID and every process of the test user, which fn-run-detached starts in a session of its own, and removes a FIFO left at authorized_keys, so delete_user finds the user idle
@@ -102,12 +118,13 @@ kill_background_processes() {
 TARGET_DIR=/tmp/sshcommand-target
 TTY_PROBE=/tmp/sshcommand-tty-probe.sh
 REAL_HOME=/tmp/sshcommand-real-home
-SPACE_HOME="/tmp/sshcommand home"
-QUOTE_HOME="/tmp/sshcommand'home"
-BACKSLASH_HOME='/tmp/sshcommand\thome'
-PUNCT_HOME='/tmp/sshcommand home;&(x)*$y'
+SPACE_HOME="/home/sshcommand home"
+QUOTE_HOME="/home/sshcommand'home"
+BACKSLASH_HOME='/home/sshcommand\thome'
+PUNCT_HOME='/home/sshcommand home;&(x)*$y'
 LINKED_FILE=/tmp/sshcommand-linked
 LINKED_DIR=/tmp/sshcommand-linked-dir
+TMP_HOME=/tmp/sshcommand-tmp-home
 DEFAULT_ALLOWED_KEYS=no-agent-forwarding,no-user-rc,no-X11-forwarding,no-port-forwarding
 
 setup_target() {
@@ -1324,7 +1341,7 @@ find_user_head() {
   assert_failure
   assert_line "Unable to add a key: the home directory $BACKSLASH_HOME contains a quote, backslash, backtick or newline"
   cmp "$TEST_KEY_DIR/orig-keys" "$BACKSLASH_HOME/.ssh/authorized_keys" || flunk "authorized_keys changed"
-  [[ ! -e $'/tmp/sshcommand\thome' ]] || flunk "a mangled home path was created"
+  [[ ! -e $'/home/sshcommand\thome' ]] || flunk "a mangled home path was created"
   rm -f "$TEST_KEY_DIR/orig-keys"
 }
 
@@ -1755,6 +1772,46 @@ EOF
 make_scratch_dir() {
   SCRATCH_DIR="$(mktemp -d /tmp/sshcommand-scratch.XXXXXX)"
   chown "$TEST_USER" "$SCRATCH_DIR"
+}
+
+# makes ROOT_BASE, a directory owned by root with mode 0755 in /var/lib, which is owned by root with mode 0755, so create accepts a home below it
+make_root_base() {
+  ROOT_BASE="$(mktemp -d /var/lib/sshcommand-test.XXXXXX)"
+  chmod 0755 "$ROOT_BASE"
+}
+
+# gives / back to the owner in SLASH_OWNER and removes what create made there
+restore_slash() {
+  chown "$SLASH_OWNER" /
+  rm -rf /.ssh /.sshcommand
+  SLASH_OWNER=""
+}
+
+# sets the home of the test user to $1 and runs create, with the umask $2 if given, for at most a minute
+create_with_home() {
+  usermod -d "$1" "$TEST_USER"
+  run timeout 60 bash -c "${2:+umask $2 && }sshcommand create $TEST_USER ls"
+  echo "home $1: status $status, output: $output"
+}
+
+# the error for the home $1 below the directory $2, which another user could change
+unsafe_path_error() {
+  echo "Unable to use $1 as the home directory of ${TEST_USER}: $2 on its path must be owned by root and not writable by group or others, or another user could redirect what create does there as root; fix $2 as root, or set another home directory with usermod -d"
+}
+
+# the error for the root-owned home $1 that holds files of root or of other users
+shared_files_error() {
+  echo "Unable to use $1 as the home directory of ${TEST_USER}: it is owned by root and holds files of root or of other users (a deleted user's uid may have been reused), so it looks like a shared directory; set a dedicated home directory with usermod -d, or if it is meant to be the home of ${TEST_USER}, check what is in it and run as root: chown -h ${TEST_USER} $(printf '%q' "$1")"
+}
+
+# the error for the home $1, not owned by the user, that group or others can write
+shared_writable_error() {
+  echo "Unable to use $1 as the home directory of ${TEST_USER}: it is not owned by ${TEST_USER} and is writable by group or others, so it looks like a shared directory; set a dedicated home directory with usermod -d, or if it is meant to be the home of ${TEST_USER}, run as root: chown -h ${TEST_USER} $(printf '%q' "$1") && chmod go-w $(printf '%q' "$1")"
+}
+
+# the error for the home $1 owned by the existing user $2
+other_owner_error() {
+  echo "Unable to use $1 as the home directory of ${TEST_USER}: it is owned by $2, another user, maybe because a deleted user's uid was reused; set another home directory with usermod -d, or once you have checked what is in it, run as root: chown -h ${TEST_USER} $(printf '%q' "$1")"
 }
 
 # creates the test key $2 and adds it under the name $1 with acl-add
@@ -5900,4 +5957,221 @@ run_migrate_answer() {
   run_migrate
   assert_failure "$(migrate_error)"
   cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
+}
+
+@test "(core) sshcommand create (refuses a home of /)" {
+  local owner_before owner_after
+  if [[ -e /.ssh ]] || [[ -L /.ssh ]] || [[ -e /.sshcommand ]] || [[ -L /.sshcommand ]]; then
+    flunk "/.ssh or /.sshcommand exists before the test"
+  fi
+  owner_before="$(stat -c '%u:%g' /)"
+  SLASH_OWNER="$owner_before"
+  create_with_home /
+  # / is given back and what create made there removed before anything is asserted
+  owner_after="$(stat -c '%u:%g' /)"
+  restore_slash
+  assert_failure "Unable to use / as the home directory of ${TEST_USER}: create gives the home directory to the user; set a dedicated home directory with usermod -d"
+  assert_equal "$owner_before" "$owner_after"
+}
+
+@test "(core) sshcommand create (refuses a home below a directory another user can change)" {
+  local dir mode
+  make_root_base
+  # sticky or not, group or others
+  for mode in 1777 0777 0775 0757; do
+    dir="$ROOT_BASE/m$mode"
+    mkdir "$dir"
+    chmod "$mode" "$dir"
+    create_with_home "$dir/home"
+    assert_failure "$(unsafe_path_error "$dir/home" "$dir")"
+    [[ ! -e "$dir/home" ]] || flunk "$dir/home was created"
+  done
+
+  dir="$ROOT_BASE/owned"
+  mkdir "$dir"
+  chown "$TEST_USER" "$dir"
+  create_with_home "$dir/home"
+  assert_failure "$(unsafe_path_error "$dir/home" "$dir")"
+  [[ ! -e "$dir/home" ]] || flunk "$dir/home was created"
+
+  create_with_home "$TMP_HOME"
+  assert_failure "$(unsafe_path_error "$TMP_HOME" /tmp)"
+  [[ ! -e "$TMP_HOME" ]] || flunk "$TMP_HOME was created"
+
+  # every directory on the path counts, not only the parent
+  mkdir -p "$ROOT_BASE/gp/p"
+  chown "$TEST_USER" "$ROOT_BASE/gp"
+  create_with_home "$ROOT_BASE/gp/p/home"
+  assert_failure "$(unsafe_path_error "$ROOT_BASE/gp/p/home" "$ROOT_BASE/gp")"
+  [[ ! -e "$ROOT_BASE/gp/p/home" ]] || flunk "the home was created"
+}
+
+@test "(core) sshcommand create (checks the directories symlinks on the path of the home lead through)" {
+  local entry home dir
+  make_root_base
+  mkdir -p "$ROOT_BASE/w/inner" "$ROOT_BASE/sub"
+  chown "$TEST_USER" "$ROOT_BASE/w"
+  ln -s w "$ROOT_BASE/rel"
+  ln -s ../w "$ROOT_BASE/sub/up"
+  ln -s w/inner "$ROOT_BASE/deep"
+  ln -s /tmp "$ROOT_BASE/abs"
+  for entry in "$ROOT_BASE/rel/home:$ROOT_BASE/w" "$ROOT_BASE/sub/up/home:$ROOT_BASE/w" "$ROOT_BASE/deep/home:$ROOT_BASE/w" "$ROOT_BASE/abs/${TMP_HOME##*/}:/tmp"; do
+    home="${entry%:*}"
+    dir="${entry##*:}"
+    create_with_home "$home"
+    assert_failure "$(unsafe_path_error "$home" "$dir")"
+    [[ ! -e "$home" ]] || flunk "$home was created"
+  done
+}
+
+@test "(core) sshcommand create (follows at most 40 symlinks on the path of the home)" {
+  local i
+  make_root_base
+  # main fails here too, only with mkdir's error instead of this one
+  ln -s loop "$ROOT_BASE/loop"
+  create_with_home "$ROOT_BASE/loop/home"
+  assert_failure "Unable to use $ROOT_BASE/loop/home as the home directory of ${TEST_USER}: its path passes through more than 40 symlinks"
+
+  mkdir "$ROOT_BASE/real"
+  chmod 0755 "$ROOT_BASE/real"
+  ln -s real "$ROOT_BASE/l41"
+  for ((i = 40; i >= 1; i--)); do
+    ln -s "l$((i + 1))" "$ROOT_BASE/l$i"
+  done
+  create_with_home "$ROOT_BASE/l1/home"
+  assert_failure "Unable to use $ROOT_BASE/l1/home as the home directory of ${TEST_USER}: its path passes through more than 40 symlinks"
+  [[ ! -e "$ROOT_BASE/real/home" ]] || flunk "the home was created"
+
+  # baseline: main does this too; 40 symlinks, as many as the kernel follows
+  create_with_home "$ROOT_BASE/l2/home"
+  assert_success
+  assert_equal "$TEST_USER $TEST_USER" "$(stat -c '%U' "$ROOT_BASE/real/home" "$ROOT_BASE/real/home/.ssh/authorized_keys" | xargs)"
+}
+
+@test "(core) sshcommand create (refuses a home that is not a directory)" {
+  make_root_base
+  install -o root -g root -m 0644 /dev/null "$ROOT_BASE/file"
+  create_with_home "$ROOT_BASE/file"
+  assert_failure "Unable to use $ROOT_BASE/file as the home directory of ${TEST_USER}: it is not a directory; set a dedicated home directory with usermod -d"
+  assert_equal "0 644" "$(stat -c '%u %a' "$ROOT_BASE/file")"
+}
+
+@test "(core) sshcommand create (refuses a privilege separation directory of sshd)" {
+  local dir
+  for dir in /var/empty /run/sshd /usr/share/empty.sshd; do
+    if [[ ! -e "$dir" ]]; then
+      mkdir -m 0555 "$dir"
+      MADE_DIRS+=("$dir")
+    fi
+    [[ "$(stat -c %u "$dir")" == 0 ]] || flunk "$dir is not owned by root"
+    create_with_home "$dir"
+    assert_failure "Unable to use $dir as the home directory of ${TEST_USER}: it is $dir, which sshd needs owned by root; set a dedicated home directory with usermod -d"
+    assert_equal 0 "$(stat -c %u "$dir")"
+  done
+}
+
+@test "(core) sshcommand create (refuses a home that looks like a shared directory)" {
+  local home
+  make_root_base
+  home="$ROOT_BASE/shared"
+  mkdir "$home"
+  chmod 0755 "$home"
+
+  touch "$home/rootfile"
+  create_with_home "$home"
+  assert_failure "$(shared_files_error "$home")"
+  assert_equal 0 "$(stat -c %u "$home")"
+  rm "$home/rootfile"
+
+  # a file of another existing user, such as one that got the uid of a deleted user
+  install -o nobody -m 0644 /dev/null "$home/otherfile"
+  create_with_home "$home"
+  assert_failure "$(shared_files_error "$home")"
+  assert_equal 0 "$(stat -c %u "$home")"
+  rm "$home/otherfile"
+
+  chmod 1777 "$home"
+  create_with_home "$home"
+  assert_failure "$(shared_writable_error "$home")"
+  assert_equal "0 1777" "$(stat -c '%u %a' "$home")"
+
+  # also when the owner is a uid left from a deleted user
+  chown 4242 "$home"
+  create_with_home "$home"
+  assert_failure "$(shared_writable_error "$home")"
+  assert_equal "4242 1777" "$(stat -c '%u %a' "$home")"
+
+  chmod 0755 "$home"
+  chown nobody "$home"
+  create_with_home "$home"
+  assert_failure "$(other_owner_error "$home" nobody)"
+  assert_equal nobody "$(stat -c %U "$home")"
+
+  # the printed command makes the next create accept it
+  chown -h "$TEST_USER" "$home"
+  create_with_home "$home"
+  assert_success
+}
+
+@test "(core) sshcommand create (checks the path before the home itself)" {
+  make_root_base
+  mkdir -m 0777 "$ROOT_BASE/open"
+  chmod 0777 "$ROOT_BASE/open"
+  mkdir "$ROOT_BASE/open/home"
+  chown nobody "$ROOT_BASE/open/home"
+  create_with_home "$ROOT_BASE/open/home"
+  assert_failure "$(unsafe_path_error "$ROOT_BASE/open/home" "$ROOT_BASE/open")"
+  [[ "$output" != *chown* ]] || flunk "a chown command was printed for a home another user can swap"
+  assert_equal nobody "$(stat -c %U "$ROOT_BASE/open/home")"
+}
+
+@test "(core) sshcommand create (makes missing directories without write permission for group or others)" {
+  make_root_base
+  create_with_home "$ROOT_BASE/a/b/home" 000
+  assert_success
+  assert_equal "root 755 root 755 $TEST_USER 755" "$(stat -c '%U %a' "$ROOT_BASE/a" "$ROOT_BASE/a/b" "$ROOT_BASE/a/b/home" | xargs)"
+
+  # the stricter umask of root is kept for the home, and the parents stay reachable
+  rm -rf "$ROOT_BASE/a"
+  create_with_home "$ROOT_BASE/a/b/home" 077
+  assert_success
+  assert_equal "root 755 root 755 $TEST_USER 700" "$(stat -c '%U %a' "$ROOT_BASE/a" "$ROOT_BASE/a/b" "$ROOT_BASE/a/b/home" | xargs)"
+}
+
+@test "(core) sshcommand create (accepts homes kept from a deleted user and a new filesystem)" {
+  local home
+  # baseline: main does this too
+  make_root_base
+  home="$ROOT_BASE/kept"
+  mkdir -m 0755 "$home" "$home/lost+found"
+  install -o 4242 -m 0644 /dev/null "$home/old-app-data"
+  create_with_home "$home"
+  assert_success
+  assert_equal "$TEST_USER" "$(stat -c %U "$home")"
+  assert_equal "4242 0" "$(stat -c %u "$home/old-app-data" "$home/lost+found" | xargs)"
+
+  # owned by a uid with no passwd entry, as after a dokku purge, with root's files in it
+  home="$ROOT_BASE/purged"
+  mkdir -m 0755 "$home"
+  touch "$home/rootfile"
+  chown 4242 "$home"
+  create_with_home "$home"
+  assert_success
+  assert_equal "$TEST_USER" "$(stat -c %U "$home")"
+}
+
+@test "(core) sshcommand create (accepts a home below a symlink to a directory only root can change)" {
+  # baseline: main does this too
+  make_root_base
+  mkdir -m 0755 "$ROOT_BASE/data" "$ROOT_BASE/data/home" "$ROOT_BASE/sub"
+  ln -s ../data/home "$ROOT_BASE/sub/home"
+  create_with_home "$ROOT_BASE/sub/home/${TEST_USER}"
+  assert_success
+  assert_equal "$TEST_USER $TEST_USER" "$(stat -c %U "$ROOT_BASE/data/home/${TEST_USER}" "$ROOT_BASE/data/home/${TEST_USER}/.sshcommand" | xargs)"
+
+  run bash -c "sshcommand acl-add $TEST_USER user1 ${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+  grep -qF 'NAME=\"user1\"' "$ROOT_BASE/data/home/${TEST_USER}/.ssh/authorized_keys" || flunk "the key was not added"
 }
