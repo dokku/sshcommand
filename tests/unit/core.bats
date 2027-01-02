@@ -1902,34 +1902,53 @@ add_stored_key() {
   done
 }
 
-@test "(core) sshcommand acl-remove (only the acl-add position matches)" {
-  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys"
-  create_test_key key_comment
-  create_test_key key_options
-  create_test_key key_other
+@test "(core) sshcommand acl-remove (names after blanks, other options or Command= are removed, and only in the command option)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line
+  local id
+  for id in comment spaces case options broken other mixed environment unreadable; do
+    create_test_key "key_$id"
+  done
+  create_test_key key_other_template
   add_named_key target key_target
   add_named_key target2 key_target2
   cp "$authorized_keys" "$TEST_KEY_DIR/added_keys"
 
-  # the lines that hold the name elsewhere are written after the acl-add calls, so only acl-remove sees them
+  # the lines that hold the name are written after the acl-add calls, so only acl-remove sees them;
+  # the first four lines hold it in the command option, after spaces, with the keyword in another case, after other options, and at the start of a line whose options it broke, which sshd refuses
+  # shellcheck disable=SC2016
+  {
+    printf '  %s\n' "$(managed_line "$(sha256_of key_spaces)" target key_spaces)"
+    line="$(managed_line "$(sha256_of key_case)" target key_case)"
+    printf 'Command=%s\n' "${line#command=}"
+    printf 'no-pty,%s\n' "$(managed_line "$(sha256_of key_options)" target key_options)"
+    printf 'Command="FINGERPRINT=%s NAME=\\"target\\" x"\\ y" %s %s\n' "$(sha256_of key_broken)" "$(key_type key_broken)" "$(key_blob key_broken)"
+  } >"$TEST_KEY_DIR/removed"
+  # the other lines hold it in a key comment, in the value of another option after the command option, also after Command=, in an environment option, and after other options in a line whose options it broke, which sshd refuses
   # shellcheck disable=SC2016
   {
     printf '%s NAME=\\"target\\" \n' "$(cat "${TEST_KEY_DIR}/key_comment.pub")"
-    printf 'no-pty,command="FINGERPRINT=%s NAME=\\"target\\" `cat /dev/null` $SSH_ORIGINAL_COMMAND" %s\n' "$(fingerprint_of "${TEST_KEY_DIR}/key_options.pub")" "$(cat "${TEST_KEY_DIR}/key_options.pub")"
-    cat "$TEST_KEY_DIR/added_keys"
+    printf 'no-pty,command="FINGERPRINT=%s",environment="A=b NAME=\\"target\\" x" %s %s\n' "$(sha256_of key_other)" "$(key_type key_other)" "$(key_blob key_other)"
+    printf 'Command="FINGERPRINT=%s",environment="A=b NAME=\\"target\\" x" %s %s\n' "$(sha256_of key_mixed)" "$(key_type key_mixed)" "$(key_blob key_mixed)"
+    printf 'environment="FINGERPRINT=%s NAME=\\"target\\" x" %s %s\n' "$(sha256_of key_environment)" "$(key_type key_environment)" "$(key_blob key_environment)"
+    printf 'no-pty,command="FINGERPRINT=%s NAME=\\"target\\" x"\\ y" %s %s\n' "$(sha256_of key_unreadable)" "$(key_type key_unreadable)" "$(key_blob key_unreadable)"
+  } >"$TEST_KEY_DIR/kept"
+  {
+    cat "$TEST_KEY_DIR/removed" "$TEST_KEY_DIR/kept" "$TEST_KEY_DIR/added_keys"
+    printf '%s\r\n' "$(old_template_line other "${TEST_KEY_DIR}/key_other_template.pub")"
+    printf '# a last line without a final newline'
   } >"$authorized_keys"
   {
-    printf '%s\r\n' "$(old_template_line other "${TEST_KEY_DIR}/key_other.pub")"
+    cat "$TEST_KEY_DIR/kept"
+    grep -vF "$(cat "${TEST_KEY_DIR}/key_target.pub")" "$TEST_KEY_DIR/added_keys" || true
+    printf '%s\r\n' "$(old_template_line other "${TEST_KEY_DIR}/key_other_template.pub")"
     printf '# a last line without a final newline'
-  } >>"$authorized_keys"
-  grep -vF "$(authorized_keys_line key_target)" "$authorized_keys" >"$TEST_KEY_DIR/expected_keys" || true
-  truncate -s -1 "$TEST_KEY_DIR/expected_keys"
+  } >"$TEST_KEY_DIR/expected_keys"
 
   run sshcommand acl-remove "$TEST_USER" target
   echo "output: $output"
   echo "status: $status"
   assert_success ""
-  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys does not hold exactly the lines other than the target key"
+  cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys does not hold exactly the lines other than those of the target key"
 }
 
 @test "(core) sshcommand acl-add (duplicate check ignores regex matches)" {
@@ -3078,6 +3097,236 @@ list_with_stderr() {
 # prints the warning list gives for the line $1 it cannot read
 list_skip_warning() {
   echo "/home/${TEST_USER}/.ssh/authorized_keys line $1 holds a FINGERPRINT= command that list cannot read, skipping it; remove its key with acl-remove-by-fingerprint or edit the line by hand"
+}
+
+# prints the warning list gives for the line $1 that stores a fingerprint in an environment option and has no FINGERPRINT= command
+list_environment_warning() {
+  echo "/home/${TEST_USER}/.ssh/authorized_keys line $1 stores a fingerprint in an environment option, not in a FINGERPRINT= command, so list does not show it; remove its key with acl-remove-by-fingerprint or edit the line by hand"
+}
+
+# prints the list warnings in $TEST_KEY_DIR/stderr other than those of the ssh-keygen check
+list_parse_warnings() {
+  grep -v ' failed ssh-keygen check' "$TEST_KEY_DIR/stderr" || true
+}
+
+@test "(core) sshcommand list (options before command=, leading blanks and the keyword in any case)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line id index quoted='from="10.0.0.1,10.0.0.2",environment="X=y z"' entries=()
+  for id in spaces tab case options quoted after; do
+    create_test_key "key_$id"
+  done
+  {
+    printf '  %s\n' "$(managed_line "$(sha256_of key_spaces)" spaces key_spaces)"
+    printf '\t%s\n' "$(managed_line "$(sha256_of key_tab)" tab key_tab)"
+    line="$(managed_line "$(sha256_of key_case)" case key_case)"
+    printf 'Command=%s\n' "${line#command=}"
+    printf 'no-pty,%s\n' "$(managed_line "$(sha256_of key_options)" options key_options)"
+    printf '%s,%s\n' "$quoted" "$(managed_line "$(sha256_of key_quoted)" quoted key_quoted)"
+    line="$(managed_line "$(sha256_of key_after)" after key_after)"
+    printf 'no-pty,%s\n' "${line/\",$DEFAULT_ALLOWED_KEYS /\" }"
+  } >"$authorized_keys"
+
+  entries=(
+    "$(sha256_of key_spaces)" spaces "$DEFAULT_ALLOWED_KEYS" "$(key_type key_spaces) $(key_blob key_spaces)"
+    "$(sha256_of key_tab)" tab "$DEFAULT_ALLOWED_KEYS" "$(key_type key_tab) $(key_blob key_tab)"
+    "$(sha256_of key_case)" case "$DEFAULT_ALLOWED_KEYS" "$(key_type key_case) $(key_blob key_case)"
+    "$(sha256_of key_options)" options "no-pty,$DEFAULT_ALLOWED_KEYS" "$(key_type key_options) $(key_blob key_options)"
+    "$(sha256_of key_quoted)" quoted "$quoted,$DEFAULT_ALLOWED_KEYS" "$(key_type key_quoted) $(key_blob key_quoted)"
+    "$(sha256_of key_after)" after no-pty "$(key_type key_after) $(key_blob key_after)"
+  )
+  list_with_stderr false "$TEST_USER"
+  assert_success "$(
+    for ((index = 0; index < ${#entries[@]}; index += 4)); do
+      list_text_line "${entries[index]}" "${entries[index + 1]}" "${entries[index + 2]}"
+    done
+  )"
+  assert_equal "" "$(cat "$TEST_KEY_DIR/stderr")"
+  assert_equal "$(list_json "${entries[@]}")" "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+
+  run sshcommand list "$TEST_USER" options
+  assert_success "$(list_text_line "${entries[12]}" options "${entries[14]}")"
+  assert_equal "$(list_json "${entries[@]:16:4}")" "$(sshcommand list "$TEST_USER" quoted json)"
+}
+
+@test "(core) sshcommand list (a fingerprint in an environment option is reported, not listed)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line id
+  for id in good space closed command first last; do
+    create_test_key "key_$id"
+  done
+  {
+    printf '%s\n' "$(managed_line "$(sha256_of key_good)" good key_good)"
+    printf 'environment="FINGERPRINT=%s x" %s %s\n' "$(sha256_of key_space)" "$(key_type key_space)" "$(key_blob key_space)"
+    printf 'environment="FINGERPRINT=%s" %s %s\n' "$(sha256_of key_closed)" "$(key_type key_closed)" "$(key_blob key_closed)"
+    printf 'no-pty,environment="FINGERPRINT=%s",command="/bin/true" %s %s\n' "$(sha256_of key_command)" "$(key_type key_command)" "$(key_blob key_command)"
+    # with a FINGERPRINT= command too, the line is listed from its command, the environment option before or after it
+    printf 'environment="FINGERPRINT=%s x",%s\n' "$(sha256_of key_good)" "$(managed_line "$(sha256_of key_first)" first key_first)"
+    line="$(managed_line "$(sha256_of key_last)" last key_last)"
+    printf '%s\n' "${line/,$DEFAULT_ALLOWED_KEYS /,$DEFAULT_ALLOWED_KEYS,environment=\"FINGERPRINT=$(sha256_of key_good)\" }"
+  } >"$authorized_keys"
+
+  local entries=(
+    "$(sha256_of key_good)" good "$DEFAULT_ALLOWED_KEYS" "$(key_type key_good) $(key_blob key_good)"
+    "$(sha256_of key_first)" first "environment=\"FINGERPRINT=$(sha256_of key_good) x\",$DEFAULT_ALLOWED_KEYS" "$(key_type key_first) $(key_blob key_first)"
+    "$(sha256_of key_last)" last "$DEFAULT_ALLOWED_KEYS,environment=\"FINGERPRINT=$(sha256_of key_good)\"" "$(key_type key_last) $(key_blob key_last)"
+  )
+  local warnings
+  warnings="$(for line in 2 3 4; do list_environment_warning "$line"; done)"
+  list_with_stderr false "$TEST_USER"
+  assert_success "$(
+    list_text_line "${entries[0]}" good "${entries[2]}"
+    list_text_line "${entries[4]}" first "${entries[6]}"
+    list_text_line "${entries[8]}" last "${entries[10]}"
+  )"
+  assert_equal "$warnings" "$(cat "$TEST_KEY_DIR/stderr")"
+  list_with_stderr false "$TEST_USER" "" json
+  assert_success
+  assert_equal "$(list_json "${entries[@]}")" "$(jq -cM . <<<"$output")"
+  assert_equal "$warnings" "$(cat "$TEST_KEY_DIR/stderr")"
+
+  # the warning is true: acl-remove-by-fingerprint removes each of those lines
+  for id in space closed command; do
+    cp "$authorized_keys" "$TEST_KEY_DIR/before"
+    grep -vF "$(key_blob "key_$id")" "$TEST_KEY_DIR/before" >"$TEST_KEY_DIR/expected_keys"
+    remove_by_fingerprint_and_expect "$(sha256_of "key_$id")"
+  done
+}
+
+@test "(core) sshcommand list (fields come only from the command option whatever the other options hold)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" alice_fp options
+  create_test_key key_alice
+  create_test_key key_mallory
+  alice_fp="$(sha256_of key_alice)"
+  options="environment=\"FINGERPRINT=$alice_fp NAME=\\\"alice\\\" x\",from=\"a b\""
+  # shellcheck disable=SC2016
+  printf '%s,%s\n' "$options" "$(managed_line "$(sha256_of key_mallory)" mallory key_mallory "command=\"FINGERPRINT=$alice_fp NAME=\\\"alice\\\" \`cat x\`\"")" >"$authorized_keys"
+
+  run sshcommand list "$TEST_USER"
+  echo "output: $output"
+  assert_success "$(list_text_line "$(sha256_of key_mallory)" mallory "$options,$DEFAULT_ALLOWED_KEYS")"
+  # shellcheck disable=SC2016
+  assert_equal \
+    "$(list_json "$(sha256_of key_mallory)" mallory "$options,$DEFAULT_ALLOWED_KEYS" "$(key_type key_mallory) $(key_blob key_mallory) command=\"FINGERPRINT=$alice_fp NAME=\\\"alice\\\" \`cat x\`\"")" \
+    "$(sshcommand list "$TEST_USER" "" json | jq -cM .)"
+  run sshcommand list "$TEST_USER" alice
+  assert_failure ""
+  assert_equal "[]" "$(sshcommand list "$TEST_USER" alice json)"
+}
+
+@test "(core) sshcommand list (unquoted names only at the start of the line, and unreadable lines with the keyword in any case)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line
+  save_legacy_line spaces deploy
+  save_legacy_line options deploy
+  save_legacy_line case deploy
+  create_test_key key_broken
+  {
+    printf '  %s\n' "$(cat "$TEST_KEY_DIR/line_spaces")"
+    printf 'no-pty,%s\n' "$(cat "$TEST_KEY_DIR/line_options")"
+    line="$(cat "$TEST_KEY_DIR/line_case")"
+    printf 'Command=%s\n' "${line#command=}"
+    # options a name with a quote broke, which sshd refuses
+    printf 'Command="FINGERPRINT=%s NAME=\\"a"\\ b\\" x" %s %s\n' "$(sha256_of key_broken)" "$(key_type key_broken)" "$(key_blob key_broken)"
+  } >"$authorized_keys"
+
+  list_with_stderr true "$TEST_USER"
+  assert_success ""
+  assert_equal "$(for line in 1 2 3 4; do list_skip_warning "$line"; done)" "$(list_parse_warnings)"
+}
+
+@test "(core) sshcommand acl-add (the duplicate name check finds names after blanks, other options or Command=)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line id
+  for id in stored new comment other mixed; do
+    create_test_key "key_$id"
+  done
+  line="$(managed_line "$(sha256_of key_stored)" target key_stored)"
+  # shellcheck disable=SC2016
+  for line in \
+    "  $line" \
+    $'\t'"$line" \
+    "Command=${line#command=}" \
+    "no-pty,$line" \
+    "$(printf 'Command="FINGERPRINT=%s NAME=\\"target\\" x"\\ y" %s %s' "$(sha256_of key_stored)" "$(key_type key_stored)" "$(key_blob key_stored)")"; do
+    printf '%s\n' "$line" >"$authorized_keys"
+    run sshcommand acl-add "$TEST_USER" target "${TEST_KEY_DIR}/key_new.pub"
+    echo "acl-add target beside [$line]: status $status, output: $output"
+    assert_failure "Duplicate ssh key name"
+    assert_equal "$line" "$(cat "$authorized_keys")"
+  done
+
+  # the name in a comment line, a key comment or another option's value after the command option does not block it; the last line, after Command=, is new here, and the others are baselines
+  {
+    printf '# %s\n' "$(managed_line "$(sha256_of key_stored)" target key_stored)"
+    printf '%s NAME=\\"target\\" \n' "$(cat "${TEST_KEY_DIR}/key_comment.pub")"
+    printf 'no-pty,command="FINGERPRINT=%s",environment="A=b NAME=\\"target\\" x" %s %s\n' "$(sha256_of key_other)" "$(key_type key_other)" "$(key_blob key_other)"
+    printf 'Command="FINGERPRINT=%s",environment="A=b NAME=\\"target\\" x" %s %s\n' "$(sha256_of key_mixed)" "$(key_type key_mixed)" "$(key_blob key_mixed)"
+  } >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run sshcommand acl-add "$TEST_USER" target "${TEST_KEY_DIR}/key_new.pub"
+  echo "acl-add target: status $status, output: $output"
+  assert_success "$(sha256_of key_new)"
+  assert_appended_key "$TEST_KEY_DIR/expected_keys" target key_new
+}
+
+@test "(core) sshcommand acl-add (the fingerprint check finds a fingerprint in an environment option)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" fingerprint line
+  create_test_key key_o
+  create_test_key key_v
+  fingerprint="$(sha256_of key_v)"
+  # the lines store the fingerprint of V with the key of O, so only the fingerprint check can see them: followed by a space, closed by the quote, and beside another command
+  for line in \
+    "environment=\"FINGERPRINT=$fingerprint x\" $(key_type key_o) $(key_blob key_o)" \
+    "environment=\"FINGERPRINT=$fingerprint\" $(key_type key_o) $(key_blob key_o)" \
+    "no-pty,Environment=\"FINGERPRINT=$fingerprint\",command=\"/bin/true\" $(key_type key_o) $(key_blob key_o)"; do
+    printf '%s\n' "$line" >"$authorized_keys"
+    run sshcommand acl-add "$TEST_USER" v "${TEST_KEY_DIR}/key_v.pub"
+    echo "acl-add v beside [$line]: status $status, output: $output"
+    assert_failure "Duplicate ssh public key specified"
+    assert_equal "$line" "$(cat "$authorized_keys")"
+  done
+
+  # a longer value that only starts with the fingerprint is another fingerprint
+  line="environment=\"FINGERPRINT=${fingerprint}x\" $(key_type key_o) $(key_blob key_o)"
+  printf '%s\n' "$line" >"$authorized_keys"
+  cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
+  run sshcommand acl-add "$TEST_USER" v "${TEST_KEY_DIR}/key_v.pub"
+  echo "acl-add v beside [$line]: status $status, output: $output"
+  assert_success "$fingerprint"
+  assert_appended_key "$TEST_KEY_DIR/expected_keys" v key_v
+}
+
+@test "(core) sshcommand list and acl-remove (every listed name removes its line)" {
+  local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" line name
+  add_named_key plain key_plain
+  create_test_key key_spaces
+  create_test_key key_case
+  create_test_key key_options
+  create_test_key key_escaped
+  {
+    printf '  %s\n' "$(managed_line "$(sha256_of key_spaces)" spaces key_spaces)"
+    line="$(managed_line "$(sha256_of key_case)" case key_case)"
+    printf 'Command=%s\n' "${line#command=}"
+    printf 'no-pty,%s\n' "$(managed_line "$(sha256_of key_options)" options key_options)"
+    # a fingerprint with an escaped quote after other options, which acl-remove does not read as a fingerprint, so list does not show the name
+    printf 'no-pty,%s\n' "$(managed_line 'a\"b' escaped key_escaped)"
+  } >>"$authorized_keys"
+
+  list_with_stderr false "$TEST_USER" "" json
+  assert_success
+  assert_equal "$(list_skip_warning 5)" "$(cat "$TEST_KEY_DIR/stderr")"
+  assert_equal "plain spaces case options" "$(jq -r '[.[].name] | join(" ")' <<<"$output")"
+  for name in plain spaces case options; do
+    grep -vF "NAME=\\\"$name\\\" " "$authorized_keys" >"$TEST_KEY_DIR/expected_keys"
+    run sshcommand acl-remove "$TEST_USER" "$name"
+    echo "acl-remove $name: status $status, output: $output"
+    assert_success ""
+    cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "acl-remove $name did not remove exactly its line"
+  done
+  assert_equal "no-pty,$(managed_line 'a\"b' escaped key_escaped)" "$(cat "$authorized_keys")"
+}
+
+@test "(core) fn-key-options-pattern (the patterns built on fn-key-options-prefix are unchanged)" {
+  # baseline: the hashes of the patterns main printed before fn-key-options-prefix was split out
+  assert_equal "cafa9a773cad3e0cbc8ec587a028388922dd41797fdbd81257dfca08b1e58589  -" "$(bash -c 'source /usr/local/bin/sshcommand && fn-key-options-pattern' | sha256sum)"
+  assert_equal "92ce27e76e5291be9305e7950c6917a59b4d90889a26026db2ecdcf0127c4972  -" "$(bash -c 'source /usr/local/bin/sshcommand && fn-key-options-pattern "\"FINGERPRINT=" environment' | sha256sum)"
+  assert_equal "17f583828f963ef37bca03ebfb21030b2f2a4a3c2312a24525135eda2ef0b6bf  -" "$(bash -c 'source /usr/local/bin/sshcommand && fn-key-options-pattern "\""' | sha256sum)"
 }
 
 @test "(core) sshcommand list (key comments do not change the listed fields)" {
@@ -5117,7 +5366,8 @@ migrate_warning() {
     r) text="a forced command with a name acl-add now refuses, holding a control character, double quote, backslash, dollar sign or backtick; left as it is, remove the key and add it again under another name" ;;
     u) text="the forced command of versions before 0.2.0 with an unquoted name holding a byte other than letters, digits and ._@:%+,/-, which the login shell may have read differently; left as it is, remove the key and add it again" ;;
     x) text="a FINGERPRINT= command acl-migrate does not recognise, such as one edited by hand; left as it is, check it, then remove the key and add it again" ;;
-    o) text="a FINGERPRINT= command after other options or spaces; left as it is, check it, then remove the key and add it again" ;;
+    o) text="a FINGERPRINT= command after other options or spaces, or with command= in another case; left as it is, check it, then remove the key and add it again" ;;
+    v) text="a fingerprint in an environment option of a line whose command= option is not a FINGERPRINT= command, which list does not show; left as it is, check it, then remove the key with acl-remove-by-fingerprint or edit the line by hand" ;;
     k) text="no command= option, so a key there is not restricted to the command in ~/.sshcommand; remove the line, or remove it and add the key with acl-add" ;;
   esac
   echo "$home/.ssh/authorized_keys $2: $text"
@@ -5344,7 +5594,7 @@ authorized_keys_stat() {
 
 @test "(core) sshcommand acl-migrate (reports lines it does not recognise and key lines without a command option)" {
   local authorized_keys="/home/${TEST_USER}/.ssh/authorized_keys" id
-  for id in bare restrict after spaces edited fp; do
+  for id in bare restrict after spaces edited fp broken closed space command; do
     create_test_key "key_$id"
   done
   {
@@ -5358,11 +5608,16 @@ authorized_keys_stat() {
     printf '\r\n'
     printf 'command="/bin/true" %s\n' "$(cat "${TEST_KEY_DIR}/key_bare.pub")"
     printf 'environment="A=1",command="/bin/true" %s\n' "$(cat "${TEST_KEY_DIR}/key_bare.pub")"
+    # options a name with a quote broke after Command=, a fingerprint in an environment option without a command option, and beside another command, followed by a space or closed by the quote
+    printf 'Command="FINGERPRINT=%s NAME=\\"a"\\ b\\" x" %s\n' "$(sha256_of key_broken)" "$(cat "${TEST_KEY_DIR}/key_broken.pub")"
+    printf 'environment="FINGERPRINT=%s" %s\n' "$(sha256_of key_closed)" "$(cat "${TEST_KEY_DIR}/key_closed.pub")"
+    printf 'environment="FINGERPRINT=%s x",command="/bin/true" %s\n' "$(sha256_of key_space)" "$(cat "${TEST_KEY_DIR}/key_space.pub")"
+    printf 'no-pty,environment="FINGERPRINT=%s",command="/bin/true" %s\n' "$(sha256_of key_command)" "$(cat "${TEST_KEY_DIR}/key_command.pub")"
   } >"$authorized_keys"
   cp "$authorized_keys" "$TEST_KEY_DIR/expected_keys"
 
   run_migrate
-  assert_success "$(migrate_warning x "lines 5, 6")"$'\n'"$(migrate_warning o "lines 3, 4")"$'\n'"$(migrate_warning k "lines 1, 2")"$'\n'"$(migrated_summary 0)"
+  assert_success "$(migrate_warning x "lines 5, 6, 11")"$'\n'"$(migrate_warning o "lines 3, 4")"$'\n'"$(migrate_warning v "lines 13, 14")"$'\n'"$(migrate_warning k "lines 1, 2, 12")"$'\n'"$(migrated_summary 0)"
   cmp "$TEST_KEY_DIR/expected_keys" "$authorized_keys" || flunk "authorized_keys changed"
 }
 
