@@ -1003,6 +1003,161 @@ USER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   done
 }
 
+# writes a stub keyctl to $SCRATCH_DIR/bin that logs its uid and its first four arguments to $SCRATCH_DIR/keyctl.log, one line per call;
+# session - true exits KEYCTL_PROBE and show @s exits KEYCTL_SHOW, both 0 by default, after printing KEYCTL_SHOW_ERROR on stderr, in German unless LC_ALL is C as strerror does, and any other session - PROG prints the keyring it joined on stderr and runs PROG as keyctl does, or fails as a join over the key quota does when KEYCTL_JOIN is fail
+install_keyctl_stub() {
+  mkdir -p "$SCRATCH_DIR/bin"
+  cat >"$SCRATCH_DIR/bin/keyctl" <<'EOF'
+#!/bin/sh
+line="$(id -u)"
+for arg in "$1" "$2" "$3" "$4"; do
+  if [ -n "$arg" ]; then
+    line="$line $arg"
+  fi
+done
+printf '%s\n' "$line" >>"$KEYCTL_LOG"
+if [ "$1 $2 $3" = "session - true" ]; then
+  exit "${KEYCTL_PROBE:-0}"
+elif [ "$1 $2" = "show @s" ]; then
+  if [ -n "${KEYCTL_SHOW_ERROR:-}" ]; then
+    if [ "${LC_ALL:-}" = C ]; then
+      printf '%s\n' "$KEYCTL_SHOW_ERROR" >&2
+    else
+      echo "Unable to dump key: Vorgang nicht zulässig" >&2
+    fi
+  fi
+  exit "${KEYCTL_SHOW:-0}"
+elif [ "$1 $2" = "session -" ]; then
+  if [ "${KEYCTL_JOIN:-}" = fail ]; then
+    echo "keyctl_join_session_keyring: Disk quota exceeded" >&2
+    exit 1
+  fi
+  echo "Joined session keyring: 1" >&2
+  shift 2
+  exec "$@"
+fi
+exit 1
+EOF
+  chmod 0755 "$SCRATCH_DIR/bin/keyctl"
+  export KEYCTL_LOG="$SCRATCH_DIR/keyctl.log"
+}
+
+# runs the sshcommand function $1 as the test user with the command after it, with the stub keyctl first in PATH and a fresh log, and its stderr in $SCRATCH_DIR/stderr
+run_with_keyctl_stub() {
+  rm -f "$KEYCTL_LOG"
+  # shellcheck disable=SC2016
+  run env PATH="$SCRATCH_DIR/bin:$PATH" bash -c 'source /usr/local/bin/sshcommand && "$@" 2>"$0"' "$SCRATCH_DIR/stderr" "$1" "$TEST_USER" "${@:2}"
+  echo "$1: status $status, output: $output, stderr: $(cat "$SCRATCH_DIR/stderr"), keyctl log: $(cat "$KEYCTL_LOG" 2>/dev/null)"
+}
+
+@test "(core) fn-run-as-user (joins a new session keyring as root before the switch where keyctl is installed)" {
+  local fn
+  make_scratch_dir
+  install_keyctl_stub
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    run_with_keyctl_stub "$fn" sh -c 'id -un; echo err >&2'
+    assert_success
+    assert_output "$TEST_USER"
+    # the errors of the command still reach the caller, and the line keyctl prints for the keyring it joined never does
+    assert_equal "err" "$(cat "$SCRATCH_DIR/stderr")"
+    assert_equal "0 session - true"$'\n'"0 session - env -i" "$(cat "$KEYCTL_LOG")"
+  done
+}
+
+@test "(core) fn-run-as-user (runs the command without a new session keyring where the keyring system calls are blocked)" {
+  local fn
+  make_scratch_dir
+  install_keyctl_stub
+  export KEYCTL_PROBE=1 KEYCTL_SHOW=1
+  # the errors keyctl show @s prints under the default seccomp profile of docker and where the kernel has no keys, on Debian and Alpine
+  for KEYCTL_SHOW_ERROR in "Unable to dump key: Operation not permitted" "Unable to dump key: Function not implemented"; do
+    export KEYCTL_SHOW_ERROR
+    for fn in fn-run-as-user fn-run-as-user-su; do
+      run_with_keyctl_stub "$fn" id -un
+      assert_success
+      assert_output "$TEST_USER"
+      assert_equal "" "$(cat "$SCRATCH_DIR/stderr")"
+      assert_equal "0 session - true"$'\n'"0 show @s" "$(cat "$KEYCTL_LOG")"
+    done
+  done
+}
+
+@test "(core) fn-run-as-user (refuses to run the command when keyctl cannot join a new session keyring)" {
+  local fn
+  make_scratch_dir
+  install_keyctl_stub
+  export KEYCTL_PROBE=1
+  # keyctl show @s works, cannot run (126 and 127, also after a line that looks like a blocked system call), or fails with an error other than those of blocked system calls
+  local show
+  for show in "0:" "0:Unable to dump key: Operation not permitted" "126:" "127:" "127:Unable to dump key: Operation not permitted" "1:Unable to dump key: Key has been revoked"; do
+    export KEYCTL_SHOW="${show%%:*}" KEYCTL_SHOW_ERROR="${show#*:}"
+    for fn in fn-run-as-user fn-run-as-user-su; do
+      run_with_keyctl_stub "$fn" sh -c 'echo ran'
+      assert_failure
+      assert_output ""
+      assert_equal "Unable to run a command as $TEST_USER: keyctl cannot join a new session keyring, for example because the key quota is used up, and without one the command would hold the session keyring of the caller; run keyctl session - true as root to see why" "$(cat "$SCRATCH_DIR/stderr")"
+      assert_equal "0 session - true"$'\n'"0 show @s" "$(cat "$KEYCTL_LOG")"
+    done
+  done
+}
+
+@test "(core) fn-run-as-user (reports a join that fails after keyctl showed it could join)" {
+  local fn
+  make_scratch_dir
+  install_keyctl_stub
+  export KEYCTL_JOIN=fail
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    run_with_keyctl_stub "$fn" sh -c 'echo ran'
+    assert_failure
+    assert_output ""
+    assert_equal "The command run as $TEST_USER did not start, or was stopped before it finished (status 1); sshcommand tried to start it through keyctl in a new session keyring and hid its startup errors, so run keyctl session - true as root to see whether one can be joined" "$(cat "$SCRATCH_DIR/stderr")"
+    assert_equal "0 session - true"$'\n'"0 session - env -i" "$(cat "$KEYCTL_LOG")"
+  done
+}
+
+@test "(core) sshcommand acl-add (joins a new session keyring for every command run as the user, also with a closed stderr)" {
+  local fingerprint
+  make_scratch_dir
+  install_keyctl_stub
+  rm -f "$KEYCTL_LOG"
+  fingerprint="$(ssh-keygen -lf "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" | awk '{print $2}')"
+  # baseline: the fingerprint and the status pass on main too, where a closed stderr is handled in the supervisor; the log is new
+  local add_status=0
+  env PATH="$SCRATCH_DIR/bin:$PATH" sshcommand acl-add "$TEST_USER" user1 "${TEST_KEY_DIR}/${TEST_KEY_NAME}.pub" >"$SCRATCH_DIR/stdout" 2>&- </dev/null || add_status=$?
+  echo "status $add_status, stdout: $(cat "$SCRATCH_DIR/stdout"), keyctl log: $(cat "$KEYCTL_LOG" 2>/dev/null)"
+  assert_equal 0 "$add_status"
+  assert_equal "$fingerprint" "$(cat "$SCRATCH_DIR/stdout")"
+  # every command run as the user probes and then joins, as root
+  [[ -s "$KEYCTL_LOG" ]] || flunk "acl-add never ran keyctl"
+  awk 'NR % 2 == 1 && $0 != "0 session - true" { bad = 1 } NR % 2 == 0 && $0 != "0 session - env -i" { bad = 1 } END { exit bad || NR % 2 }' "$KEYCTL_LOG" || flunk "acl-add ran a command as the user without probing and joining a new session keyring as root first"
+
+  # sshcommand itself may open a file on a closed fd 2 before it runs a command as the user, so the function is also run with fd 2 closed right before it
+  rm -f "$KEYCTL_LOG"
+  run env PATH="$SCRATCH_DIR/bin:$PATH" bash -c 'source /usr/local/bin/sshcommand && fn-run-as-user "$1" id -un 2>&-' _ "$TEST_USER"
+  echo "closed fd 2: status $status, output: $output, keyctl log: $(cat "$KEYCTL_LOG" 2>/dev/null)"
+  assert_success
+  assert_output "$TEST_USER"
+  assert_equal "0 session - true"$'\n'"0 session - env -i" "$(cat "$KEYCTL_LOG")"
+}
+
+@test "(core) fn-run-as-user (reports a supervisor that cannot start and keeps its error without keyctl)" {
+  local fn
+  bats_require_minimum_version 1.5.0
+  make_scratch_dir
+  for fn in fn-run-as-user fn-run-as-user-su; do
+    # keyctl is never found, whether or not the host has keyutils, while runuser and su are looked up as usual
+    # shellcheck disable=SC2016
+    run -127 bash -c 'source /usr/local/bin/sshcommand && eval "real-$(declare -f fn-command-path)" && fn-command-path() { if [ "$1" = keyctl ]; then return 1; fi; real-fn-command-path "$@"; } && BASH=/nonexistent/sshcommand-bash "$@" 2>"$0"' "$SCRATCH_DIR/stderr" "$fn" "$TEST_USER" sh -c 'echo ran'
+    echo "$fn: status $status, output: $output, stderr: $(cat "$SCRATCH_DIR/stderr")"
+    assert_equal 127 "$status"
+    assert_output ""
+    # the error of env reaches the caller as before, then the line for the start that failed
+    [[ "$(head -n 1 "$SCRATCH_DIR/stderr")" == *"/nonexistent/sshcommand-bash"* ]] || flunk "$fn hid the error of the supervisor that could not start"
+    assert_equal "The command run as $TEST_USER did not start, or was stopped before it finished (status 127)" "$(tail -n 1 "$SCRATCH_DIR/stderr")"
+    assert_equal 2 "$(wc -l <"$SCRATCH_DIR/stderr")"
+  done
+}
+
 # sets USER_READ_PID to a process of the test user that runs head, which reads authorized_keys
 find_user_head() {
   local dir uid
