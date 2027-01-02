@@ -11,6 +11,7 @@ fi
 declare SSHCOMMAND_VERSION=""
 declare SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT=${SSHCOMMAND_CHECK_DUPLICATE_FINGERPRINT:="true"}
 declare SSHCOMMAND_CHECK_DUPLICATE_NAME=${SSHCOMMAND_CHECK_DUPLICATE_NAME:="true"}
+declare SSHCOMMAND_AS_USER_TIMEOUT=${SSHCOMMAND_AS_USER_TIMEOUT:="600"}
 
 cmd-help() {
   declare desc="Shows help information for a command"
@@ -166,7 +167,7 @@ fn-run-as-user() {
   fi
 
   if l_runuser="$(fn-find-runuser)"; then
-    fn-run-detached "$l_runuser" -u "$l_user" -- /bin/sh -c "$l_script" "$@"
+    fn-run-detached "$l_user" "$l_runuser" -u "$l_user" -- /bin/sh -c "$l_script" "$@"
   else
     fn-run-as-user-su "$l_user" "$@"
   fi
@@ -182,14 +183,49 @@ fn-run-as-user-su() {
   # fn-run-detached looks programs up in its own PATH from /, so the su found here is passed by its absolute path
   l_su="$(fn-command-path su)" || log-fail "Unable to run commands as $l_user: neither runuser nor su is available"
   # shellcheck disable=SC2016
-  fn-run-detached "$l_su" -s /bin/sh -c 'cd / && umask 022 && exec "$0" "$@"' "$l_user" -- "$@"
+  fn-run-detached "$l_user" "$l_su" -s /bin/sh -c 'cd / && umask 022 && exec "$0" "$@"' "$l_user" -- "$@"
 }
 
 fn-run-detached() (
-  declare desc="Runs a command from / in a new session without a controlling terminal, with only a fixed PATH and the C locale in its environment, passing its output through pipes"
+  declare desc="Runs a command from / in a new session without a controlling terminal, with only a fixed PATH and the C locale in its environment, giving it a copy of the finite stdin in a file and passing its output through pipes, and ends its process group when it does not finish within SSHCOMMAND_AS_USER_TIMEOUT seconds; the first argument is the user it runs as, for the error"
+  declare l_user="$1"
+  shift
+  local l_alive_r l_alive_w l_bash="$BASH" l_fd l_input l_input_r l_input_w l_limit="${SSHCOMMAND_AS_USER_TIMEOUT:-600}" l_mark="" l_mark_r l_mark_w l_pid l_status=0
+  # shellcheck disable=SC2016
+  local l_supervisor='
+    limit="$1"
+    shift
+    # the watcher ends this whole process group when the limit passes or when the pipe on fd 4 ends because fn-run-detached is gone;
+    # it marks a timeout on fd 5 before the kill, and a write that fails never stops the kill
+    (
+      trap "" PIPE
+      status=0
+      read -r -t "$limit" _ <&4 || status=$?
+      if [ "$status" -gt 128 ]; then
+        printf "t\n" >&5
+      fi
+      kill -KILL 0
+    ) </dev/null >/dev/null 2>&1 &
+    watcher=$!
+    exec 4<&-
+    {
+      env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C "$@" 2>&1 1>&3 3>&- | cat >&2
+      exit "${PIPESTATUS[0]}"
+    } 3>&1 5>&- | cat 5>&-
+    status="${PIPESTATUS[0]}"
+    # the command finished: the watcher is ended by pid with a signal that cannot be ignored, and reaped, so it is never left to an init that may never reap it;
+    # any process of the user left in this group gets a TERM, ignored when sshcommand started with TERM ignored, and then a KILL, which also ends this shell,
+    # so the status goes to fn-run-detached on fd 5 first
+    kill -KILL "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    trap "" TERM
+    kill -TERM 0 2>/dev/null
+    printf "s %s\n" "$status" >&5
+    kill -KILL 0
+    exit "$status"
+  '
 
   command -v setsid >/dev/null || log-fail "Unable to run commands without a terminal: setsid is not available"
-  local l_fd
   if [[ -t 0 ]]; then
     exec </dev/null
   fi
@@ -208,16 +244,56 @@ fn-run-detached() (
     done
   fi
 
+  # the input is copied into a temporary file in /tmp only root can open, removed before the copy, and the command reads it from there:
+  # a regular file never blocks root, whatever the command or a process of the user it leaves behind does with it,
+  # and the command only starts once all of the input is there, so it never sees part of it as the whole
+  l_input="$(mktemp /tmp/sshcommand-input.XXXXXX)" || log-fail "Unable to run a command as $l_user: unable to create a temporary file for its input"
+  trap 'rm -f -- "$l_input"' EXIT
+  trap 'rm -f -- "$l_input"; exit 1' HUP INT TERM
+  # the file is opened twice on purpose: the copy goes in through one descriptor and the command reads it from the start through the other;
+  # >| writes to the file mktemp made even when SHELLOPTS in the environment turns on noclobber
+  # shellcheck disable=SC2094
+  if ! { exec {l_input_w}>|"$l_input" {l_input_r}<"$l_input"; } 2>/dev/null; then
+    rm -f -- "$l_input"
+    log-fail "Unable to run a command as $l_user: unable to open the temporary file $l_input for its input"
+  fi
+  rm -f -- "$l_input" || log-fail "Unable to run a command as $l_user: unable to remove the temporary file $l_input for its input"
+  trap - EXIT HUP INT TERM
+  cat >&"$l_input_w" || log-fail "Unable to run a command as $l_user: unable to store its input in a temporary file"
+  exec {l_input_w}>&- </dev/null
+
+  # the supervisor below starts from /, so a relative path to this bash is made absolute first
+  if [[ "$l_bash" != /* ]]; then
+    l_bash="$PWD/$l_bash"
+  fi
   # the command starts from /, so the user never sees the caller's working directory, and every path it gets is absolute
   cd / || exit 1
 
+  # two pipes, each opened a second time through /dev/fd for its write end: only this shell writes to the first, whose end tells the watcher to end the group, and only the supervisor and the watcher to the second
+  { exec {l_alive_r}< <(:) && exec {l_alive_w}>"/dev/fd/$l_alive_r" && exec {l_mark_r}< <(:) && exec {l_mark_w}>"/dev/fd/$l_mark_r"; } 2>/dev/null \
+    || log-fail "Unable to run a command as $l_user: sshcommand opens pipes a second time through /dev/fd to limit the time of commands run as another user, and that failed; make sure /proc is mounted and /dev/fd links to /proc/self/fd"
+
+  # the command and the pipes that carry its output run in a new session and process group, so the watcher's kill ends every process root waits for, and the user's processes with them unless a program such as su moves them to a session of their own;
   # stdout and stderr go through pipes so the command never holds the caller's terminal;
-  # the environment is reset before the command switches users, so no process of the user ever holds root's variables, which the user could read in /proc
-  {
-    setsid env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C "$@" 2>&1 1>&3 3>&- | cat >&2
-    exit "${PIPESTATUS[0]}"
-  } 3>&1 | cat
-  exit "${PIPESTATUS[0]}"
+  # the environment is reset before the command switches users, so no process of the user ever holds root's variables, which the user could read in /proc;
+  # bash turns job control off in this subshell even when SHELLOPTS=monitor turns it on for sshcommand, so setsid never leads a process group of its own, never forks, and $! is the new session
+  setsid env -i PATH="$PATH" "$l_bash" -c "$l_supervisor" bash "$l_limit" "$@" 0<&"$l_input_r" 4<&"$l_alive_r" 5>&"$l_mark_w" {l_input_r}<&- {l_alive_r}<&- {l_alive_w}>&- {l_mark_r}<&- {l_mark_w}>&- &
+  l_pid=$!
+  exec {l_input_r}<&- {l_alive_r}<&- {l_mark_w}>&-
+  # the notice bash prints for a killed background job is not shown
+  wait "$l_pid" 2>/dev/null || l_status=$?
+  # the supervisor always ends with a KILL, so the status comes from the mark it wrote first: "s" and the status of the command, or "t" from the watcher at the limit;
+  # without a mark, as after an OOM kill, the KILL is the status, and never reported as a timeout; every writer of the pipe is gone, so the read never waits
+  if [[ "$l_status" -eq 137 ]]; then
+    read -r -t 1 l_mark <&"$l_mark_r" || l_mark=""
+  fi
+  exec {l_alive_w}>&- {l_mark_r}<&-
+  if [[ "$l_mark" =~ ^s\ ([0-9]{1,3})$ ]]; then
+    l_status="${BASH_REMATCH[1]}"
+  elif [ "$l_mark" = t ]; then
+    printf '%s\n' "Stopped the command run as $l_user after $l_limit seconds, the limit SSHCOMMAND_AS_USER_TIMEOUT sets: it did not finish, for example because a file it opened is a named pipe" >&2 || true
+  fi
+  exit "$l_status"
 )
 
 fn-verify-file() (
@@ -243,7 +319,7 @@ fn-verify-file() (
     [[ -z "$key" ]] && continue
     [[ "$key" =~ ^#.*$ ]] && continue
 
-    printf '%s\n' "$key" >"$TMP_KEY_FILE"
+    printf '%s\n' "$key" >|"$TMP_KEY_FILE"
     if ! ssh-keygen -lf "$TMP_KEY_FILE" &>/dev/null; then
       has_errors=true
       if [[ "$l_ignore" == "false" ]]; then
@@ -292,6 +368,44 @@ fn-authorized-keys-read() {
   ' sh "$l_userhome/.ssh/authorized_keys" </dev/null
 }
 
+fn-read-bounded-script() {
+  declare desc="Prints the sh function read_bounded, which sets content to the file given as its argument, read once and only up to 16 MiB, or prints why and fails when the file cannot be read completely or is larger than 16 MiB"
+  local l_max_bytes=16777216
+
+  # shellcheck disable=SC2016
+  printf '%s' '
+    read_bounded() {
+      # the file is copied once, at most one byte over the limit, into a temporary file whose name is removed before anything is copied, so a device or a huge file never fills memory,
+      # and the size counts every byte, also the NUL bytes the shell drops from content
+      tmp="$(mktemp)" || return 1
+      trap "rm -f -- \"\$tmp\"" EXIT
+      trap "rm -f -- \"\$tmp\"; exit 1" HUP INT TERM
+      # command keeps a failed redirection of exec from ending the shell before the cleanup
+      if ! command exec 7>|"$tmp" 8<"$tmp" 9<"$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+      fi
+      rm -f -- "$tmp" || return 1
+      trap - EXIT HUP INT TERM
+      # head reports read errors in its status, so a file that cannot be read completely is never read as no match
+      head -c '"$((l_max_bytes + 1))"' -- "$1" >&7 || return 1
+      exec 7>&-
+      size="$(wc -c <&8)" || return 1
+      exec 8<&-
+      size="$(printf "%s" "$size" | tr -d " ")"
+      case "$size" in
+        "" | *[!0-9]*) return 1 ;;
+      esac
+      if [ "$size" -gt '"$l_max_bytes"' ]; then
+        printf "%s is larger than 16 MiB ('"$l_max_bytes"' bytes), the most the checks of acl-add and acl-remove-by-fingerprint read; acl-remove still removes keys by name, or edit the file by hand\n" "$1" >&2
+        return 1
+      fi
+      content="$(cat <&9)" || return 1
+      exec 9<&-
+    }
+'
+}
+
 fn-authorized-keys-match() {
   declare desc="Prints dup when a line of the user's authorized_keys matches one of the regexes, none when no line does or the file is missing, and fails on any other result; with the mode strict-regex a missing or unreadable file also fails"
   declare l_user="$1" l_userhome="$2" l_mode="$3"
@@ -300,7 +414,7 @@ fn-authorized-keys-match() {
 
   # run as the user, the check answers explicitly, so a failed user switch is never read as no match
   # shellcheck disable=SC2016
-  l_result="$(fn-run-as-user "$l_user" /bin/sh -c '
+  l_result="$(fn-run-as-user "$l_user" /bin/sh -c "$(fn-read-bounded-script)"'
     file="$1"
     mode="$2"
     shift 2
@@ -309,19 +423,17 @@ fn-authorized-keys-match() {
       shift
     done
     if [ "$mode" = strict-regex ]; then
-      # the file is read by cat, whose status reports read errors, so a file that cannot be read is never read as no match
       if [ ! -f "$file" ] || [ ! -r "$file" ]; then
         printf "%s is not a readable regular file\n" "$file" >&2
         exit 1
       fi
-      content="$(cat -- "$file")" || exit 1
-      printf "%s\n" "$content" | LC_ALL=C grep -q "$@"
     elif [ ! -e "$file" ]; then
       echo none
       exit 0
-    else
-      LC_ALL=C grep -q "$@" "$file"
     fi
+    # both modes read the file once, with a limit, so a file swapped for a device or a huge file after the checks above never fills memory
+    read_bounded "$file" || exit 1
+    printf "%s\n" "$content" | LC_ALL=C grep -q "$@"
     status=$?
     if [ "$status" -eq 0 ]; then
       echo dup
@@ -643,7 +755,7 @@ fn-authorized-keys-fingerprint-scan() {
   l_marker="#sshcommand-scan-end-$l_marker"
 
   # shellcheck disable=SC2016
-  l_output="$(fn-run-as-user "$l_user" /bin/sh -c '
+  l_output="$(fn-run-as-user "$l_user" /bin/sh -c "$(fn-read-bounded-script)"'
     export LC_ALL=C
     file="$1"
     algorithm="$2"
@@ -671,8 +783,8 @@ fn-authorized-keys-fingerprint-scan() {
       exit 1
     fi
 
-    # cat reports read errors in its status, so a file that cannot be read completely is never read as no match
-    content="$(cat -- "$file")" || exit 1
+    # read once, with a limit, so a file swapped for a device or a huge file after the check above never fills memory
+    read_bounded "$file" || exit 1
     case "
 $content
 " in
@@ -925,7 +1037,7 @@ sshcommand-create() {
       mode="$(stat -c %a "$1")" || exit 1
     fi
     tmp="$(mktemp "$1.XXXXXX")" || exit 1
-    if cat >"$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$1"; then
+    if cat >|"$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$1"; then
       exit 0
     fi
     rm -f "$tmp"
@@ -1266,6 +1378,11 @@ sshcommand-version() {
 
 main() {
   declare COMMAND_SUFFIX="$1"
+
+  # checked once, before any command runs; a leading zero is refused, so bash never reads the value as octal
+  if [[ ! "$SSHCOMMAND_AS_USER_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    log-fail "Invalid SSHCOMMAND_AS_USER_TIMEOUT: it must be a whole number of seconds from 1 to 999999"
+  fi
   if [[ -z "$COMMAND_SUFFIX" ]]; then
     sshcommand-help "$@"
     exit 1
